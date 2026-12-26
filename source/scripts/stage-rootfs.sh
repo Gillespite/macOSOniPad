@@ -718,6 +718,9 @@ if [ -d "$AVD_DST/Contents/MacOS" ]; then
                       --export-symbol _AppleAVDWrapperH264DecoderCreateInstance \
                       --export-symbol _AppleAVDWrapperLghrnDecoderCreateInstance \
                       --export-symbol _AppleAVDWrapperFghrnDecoderCreateInstance
+    # CodeResources is hard linked with thousands of other bundles in macOS (kept
+    # by rsync -H), and codesign writes it in place. Give this bundle its own file.
+    rm -f "$AVD_DST/Contents/_CodeSignature/CodeResources"
     /usr/bin/codesign -f -s - --timestamp=none "$AVD_DST" >/dev/null 2>&1
     cp "$AVD_DST/Contents/MacOS/AppleVideoDecoder" "$RETAG_CACHE/AppleVideoDecoder"
     cp "$AVD_DST/Contents/MacOS/AppleVideoDecoder" "$TRANSPLANTED_DIR/AppleVideoDecoder"
