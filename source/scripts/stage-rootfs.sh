@@ -1388,6 +1388,63 @@ cat > "$BTM_LD_DIR/com.macosonipad.wifi.plist" <<'WIFI_PLIST'
 WIFI_PLIST
 chmod 644 "$BTM_LD_DIR/com.macosonipad.wifi.plist"
 maybe_chown root:wheel "$BTM_LD_DIR/com.macosonipad.wifi.plist"
+
+# Zero-overhead WatchPaths LaunchAgent to silence iOS Simulator apsd's 40ms
+# SEP-attestation retry loop against virtual SEP (AppleVPKeyStore), which
+# otherwise drives Simulator + host diagnosticd at ~160% combined CPU.
+# Pure kqueue WatchPaths trigger: 0% CPU and 0 bytes RAM when Simulator is idle.
+cat > "$TARGET/usr/local/libexec/macosonipad-sim-apsd-guard.sh" <<'SIM_APSD_SH'
+#!/bin/sh
+# Disable iOS Simulator com.apple.apsd on booted Simulators (upstream iOS 27.3
+# Simulator apsd hardcodes _isIdentityAvailable=YES and retries SEP BAA
+# attestation every 40ms on non-SEP/virtual-SEP hosts). Local `simctl push`
+# continues to work normally; host apsd and DeviceIdentity remain untouched.
+[ -x /usr/bin/xcrun ] || exit 0
+/usr/bin/pgrep -q -x launchd_sim || exit 0
+ME="$(/usr/bin/id -un)"
+for d in /private/var/tmp/com.apple.CoreSimulator.SimDevice.*; do
+    [ -d "$d" ] || continue
+    [ "$(/usr/bin/stat -f '%Su' "$d" 2>/dev/null)" = "$ME" ] || continue
+    # Fast path (<1ms): skip devices where launchd_sim already disabled apsd (incl. shut-down devices)
+    if [ -f "$d/disabled.plist" ] && /usr/bin/grep -q 'com.apple.apsd' "$d/disabled.plist" 2>/dev/null; then
+        continue
+    fi
+    udid="${d##*.}"
+    # Only touch currently booted devices; retry briefly while a brand-new Simulator finishes bootstrap
+    for attempt in 1 2 3 4 5; do
+        if [ -f "$d/disabled.plist" ] && /usr/bin/grep -q 'com.apple.apsd' "$d/disabled.plist" 2>/dev/null; then
+            break
+        fi
+        /usr/bin/xcrun simctl list devices booted 2>/dev/null | /usr/bin/grep -q "$udid" || break
+        /usr/bin/xcrun simctl spawn "$udid" launchctl disable system/com.apple.apsd >/dev/null 2>&1 || true
+        /usr/bin/xcrun simctl spawn "$udid" launchctl bootout system/com.apple.apsd >/dev/null 2>&1 || true
+        [ "$attempt" -lt 5 ] && /bin/sleep 3
+    done
+done
+SIM_APSD_SH
+chmod 755 "$TARGET/usr/local/libexec/macosonipad-sim-apsd-guard.sh"
+maybe_chown root:wheel "$TARGET/usr/local/libexec/macosonipad-sim-apsd-guard.sh"
+cat > "$BTM_LA_DIR/com.macosonipad.sim-apsd-guard.plist" <<SIM_APSD_PLIST
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>Label</key><string>com.macosonipad.sim-apsd-guard</string>
+    <key>ProgramArguments</key>
+    <array><string>/usr/local/libexec/macosonipad-sim-apsd-guard.sh</string></array>
+    <key>RunAtLoad</key><false/>
+    <key>ThrottleInterval</key><integer>10</integer>
+    <key>WatchPaths</key>
+    <array>
+        <string>/private/var/run/com.apple.security.cryptexd/mnt</string>
+        <string>/Users/${STAGE_USER}/Library/Developer/CoreSimulator/Devices</string>
+    </array>
+</dict>
+</plist>
+SIM_APSD_PLIST
+chmod 644 "$BTM_LA_DIR/com.macosonipad.sim-apsd-guard.plist"
+maybe_chown root:wheel "$BTM_LA_DIR/com.macosonipad.sim-apsd-guard.plist"
+
 mkdir -p "$TARGET/private/var/db/com.apple.xpc.launchd"
 cat > "$TARGET/private/var/db/com.apple.xpc.launchd/disabled.plist" <<'PLIST'
 <?xml version="1.0" encoding="UTF-8"?>

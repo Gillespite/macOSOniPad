@@ -992,6 +992,91 @@ def patch_ipc_control_port_options_macos(fk: FilesetKernel) -> None:
     )
 
 
+def patch_ipc_policy_for_task_simulated(fk: FilesetKernel) -> None:
+    """Return IPC_SPACE_POLICY_DEFAULT for Simulator tasks in _ipc_policy_for_task.
+
+    On real macOS, `_ipc_policy_for_task(task)` sets `IPC_SPACE_POLICY_SIMULATED` (0x20)
+    whenever `proc_is_simulated(proc)` is true (platforms 7=iOSSim, 8=tvOSSim, 9=watchOSSim,
+    12=xrOSSim), and all 8 strict IPC hardening guard sites across XNU (`mach_port_construct`,
+    `ipc_validate_kmsg`, `mach_port_destruct`, `ipc_right_copyin`, etc.) skip strict hardening
+    when `is_policy & 0xe0`. On iPadOS, `#if XNU_TARGET_OS_OSX` dead-code-eliminates `0xe0`.
+
+    Checking `task->t_proc_ro->p_platform` in `_ipc_policy_for_task` and returning
+    `IPC_SPACE_POLICY_DEFAULT` (0x1 | opt-out bit 3, clearing strict bits 1/2/8/9/10) for
+    simulated platforms (7, 8, 9, 12) satisfies ALL 8 macOS `#0xe0` IPC hardening sites at
+    their single root-cause producer while preserving 100% full IPC hardening for native macOS.
+    """
+    k_texec = fk.entries["com.apple.kernel"].segments["__TEXT_EXEC"]
+    tex_fo = k_texec.fileoff
+    policy_hits: list[tuple[int, int, int, int, int]] = []
+    for off in range(8, k_texec.filesize - 0x48, 4):
+        w = struct.unpack_from("<I", fk.buf, tex_fo + off)[0]
+        if (w & 0xFFFFFFE0) != 0x528080E0:  # movz wR, #0x407
+            continue
+        near = struct.unpack_from("<6I", fk.buf, tex_fo + off)
+        if not (
+            any((x & 0xFFFFFFE0) == 0x52808060 for x in near)  # movz w*, #0x403
+            and any((x & 0xFFFFFFE0) == 0x52806060 for x in near)  # movz w*, #0x303
+        ):
+            continue
+        va = k_texec.vmaddr + off
+        w_bl = struct.unpack_from("<I", fk.buf, tex_fo + off - 8)[0]
+        w_mov = struct.unpack_from("<I", fk.buf, tex_fo + off - 12)[0]
+        if (w_bl & 0xFC000000) != 0x94000000 or (w_mov & 0xFFFFFFE0) != 0xAA0003E0:
+            continue
+        task_reg = w_mov & 0x1F
+        imm26 = w_bl & 0x3FFFFFF
+        if imm26 & 0x2000000:
+            imm26 -= 0x4000000
+        helper_va = (va - 8) + (imm26 << 2)
+        ro_off = None
+        for k in range(8):
+            hw = fk.read_u32(helper_va + k * 4)
+            if (hw & 0xFFC003FF) == 0xF9400001:  # ldr x1, [x0, #imm]
+                ro_off = ((hw >> 10) & 0xFFF) * 8
+                break
+        if ro_off is None:
+            continue
+        for d in range(0x20, 0x48, 4):
+            ow = struct.unpack_from("<I", fk.buf, tex_fo + off + d)[0]
+            if (ow & 0xFFE0FC1F) == 0x2A000000:  # orr w0, wP, wM
+                policy_hits.append((va + d, ow, task_reg, ro_off, helper_va))
+                break
+    if len(policy_hits) == 1:
+        orr_va, orr_w, task_reg, ro_off, helper_va = policy_hits[0]
+        pol_reg = (orr_w >> 5) & 0x1F
+        cave_va = fk.allocate_exec_cave(48, align=16, near_va=orr_va)
+        cave_insns = [
+            0xF9400000 | ((ro_off // 8) << 10) | (task_reg << 5) | 14,  # 0x00: ldr x14, [xTask, #ro_off]
+            0xB400010E,                                                  # 0x04: cbz x14, +0x20 (.keep @ 0x24)
+            0xB94041CE,                                                  # 0x08: ldr w14, [x14, #0x40] (proc_ro->p_platform)
+            0x51001DCE,                                                  # 0x0c: sub w14, w14, #7 (PLATFORM_IOSSIMULATOR)
+            0x710009DF,                                                  # 0x10: cmp w14, #2 (7=iOS, 8=tvOS, 9=watchOS Sim)
+            0x54000069,                                                  # 0x14: b.ls +0x0c (.sim @ 0x20)
+            0x710015DF,                                                  # 0x18: cmp w14, #5 (12=xrOS Sim)
+            0x54000041,                                                  # 0x1c: b.ne +0x08 (.keep @ 0x24)
+            0x52800020 | pol_reg,                                        # 0x20: movz wP, #1 (IPC_SPACE_POLICY_DEFAULT)
+            orr_w,                                                       # 0x24: orr w0, wP, wM (original)
+            fk.encode_b(cave_va + 0x28, orr_va + 4),                     # 0x28: b orr_va + 4
+        ]
+        fk.patch_bytes(
+            "ipc.policy_for_task_simulated_cave",
+            cave_va,
+            struct.pack(f"<{len(cave_insns)}I", *cave_insns),
+            expected=b"\x00" * (len(cave_insns) * 4),
+            note=f"Return IPC_SPACE_POLICY_DEFAULT (0x1) for simulated platforms (7/8/9/12) in _ipc_policy_for_task (ro_off={ro_off:#x})",
+        )
+        fk.patch_u32(
+            "ipc.policy_for_task_simulated",
+            orr_va,
+            fk.encode_b(orr_va, cave_va),
+            expected_insn=orr_w,
+            note=f"Hook _ipc_policy_for_task for macOS IPC_SPACE_POLICY_SIMULATED parity -> {cave_va:#x}",
+        )
+    elif len(policy_hits) > 1:
+        raise LookupError(f"Expected 1 _ipc_policy_for_task site, got {len(policy_hits)}")
+
+
 def patch_ppl_pmap_cs_allow_untrusted(fk: FilesetKernel) -> None:
     """Allow ad-hoc and Developer ID binaries outside TrustCache in pmap_cs (macOS parity).
 
@@ -6642,10 +6727,11 @@ def patch_amfi_allow_adhoc(fk: FilesetKernel) -> None:
 
     # Locate the stack slot holding CoreTrust `ct_policy_flags` from the `ldr xR, [sp, #imm];
     # tst xR, xM` sequence right before `unsuitable CT policy` so we can promote genuine
-    # Apple-signed macOS platform binaries (`CORETRUST_POLICY_MAC_PLATFORM`, bit 3 = 0x8,
-    # OID 1.2.840.113635.100.6.22 — e.g. iOS Simulator Runtime `launchd_sim`, `runningboardd`,
-    # `SpringBoard`, `backboardd`, and macOS Cryptex binaries) to `CS_PLATFORM_BINARY`
-    # (0x04000000) in-kernel, matching macOS AMFI's `ct-platform` fast path.
+    # Apple-signed macOS platform binaries (`CORETRUST_POLICY_MAC_PLATFORM_G2`, bit 20 = 0x100000,
+    # intersection of intermediate OID 1.2.840.113635.100.6.2.20 [0x8000_0010_0000] and leaf OID
+    # 1.2.840.113635.100.6.22 [0x0010_0008] — e.g. iOS Simulator Runtime `launchd_sim`,
+    # `runningboardd`, `SpringBoard`, `backboardd`, `CoreSimulatorService`, and macOS Cryptex
+    # binaries) to `CS_PLATFORM_BINARY` (0x04000000) in-kernel, matching macOS AMFI's `ct-platform`.
     ct_policy_sp_off = None
     for scan_va in range(xr - 0x30, xr - 0x10, 4):
         w_ldr = fk.read_u32(scan_va)
@@ -6708,9 +6794,9 @@ def patch_amfi_allow_adhoc(fk: FilesetKernel) -> None:
                         fk.patch_u32(
                             "amfi.ct_platform_tbz",
                             bail_block + 0x04,
-                            0x36180089,  # tbz w9, #3, +0x10 (-> target_va)
+                            0x36A00089,  # tbz w9, #20, +0x10 (-> target_va)
                             expected_insn=fk.read_u32(bail_block + 0x04),
-                            note="Skip CS_PLATFORM_BINARY unless CORETRUST_POLICY_MAC_PLATFORM (bit 3) is set",
+                            note="Skip CS_PLATFORM_BINARY unless CORETRUST_POLICY_MAC_PLATFORM_G2 (bit 20, 0x100000) is set",
                         )
                         fk.patch_u32(
                             "amfi.ct_platform_ldr_csflags",
@@ -14016,6 +14102,7 @@ def _apply_all_kernel_patches_inner(
         patch_vfs_firmlinks(fk, Path(cave_src).parent)
     if va47_enabled and os.environ.get("MACOSONIPAD_ROSETTA", "1") == "1":
         patch_rosetta(fk, Path(cave_src).parent)
+    patch_ipc_policy_for_task_simulated(fk)
     patch_cs_validation_category_fallback(fk)
     if not restore_ramdisk:
         patch_sysv_shm(fk, tbl_va, sc_map, Path(cave_src).parent)
