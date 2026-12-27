@@ -50,8 +50,11 @@ static void init_ax_symbols(void) {
     CFRunLoopSourceRef _runLoopSource;
     IOHIDManagerRef _kbdHidManager;
     IOHIDManagerRef _touchHidManager;
+    IONotificationPortRef _ioNotifyPort;
+    io_iterator_t _ioAddedIter;
+    io_iterator_t _ioRemovedIter;
+    BOOL _reconcilePending;
     NSMutableSet<NSValue *> *_physicalKeyboards;
-    NSTimer *_kbdReconcileTimer;
     BOOL _hardwareKeyboardConnected;
     NSTimeInterval _lastTouchEventTime;
     uint64_t _evalGeneration;
@@ -59,6 +62,7 @@ static void init_ax_symbols(void) {
 }
 - (void)handleHardwareKeyboardDevice:(IOHIDDeviceRef)device matched:(BOOL)matched;
 - (void)reconcileHardwareKeyboards;
+- (void)scheduleHardwareKeyboardReconcile;
 - (void)noteDirectTouchInput;
 @end
 
@@ -167,6 +171,19 @@ static void hidTouchInputCallback(void *ctx, IOReturn res, void *sender, IOHIDVa
     [mon noteDirectTouchInput];
 }
 
+static void ioHidServiceNotifyCallback(void *refcon, io_iterator_t iterator) {
+    BOOL any = NO;
+    io_object_t obj;
+    while ((obj = IOIteratorNext(iterator)) != IO_OBJECT_NULL) {
+        IOObjectRelease(obj);
+        any = YES;
+    }
+    if (any) {
+        TKFocusMonitor *mon = (__bridge TKFocusMonitor *)refcon;
+        [mon scheduleHardwareKeyboardReconcile];
+    }
+}
+
 @implementation TKFocusMonitor
 
 - (instancetype)init {
@@ -256,6 +273,19 @@ static void hidTouchInputCallback(void *ctx, IOReturn res, void *sender, IOHIDVa
     }
 }
 
+- (void)scheduleHardwareKeyboardReconcile {
+    if (_reconcilePending) return;
+    _reconcilePending = YES;
+    __weak typeof(self) weakSelf = self;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(120 * NSEC_PER_MSEC)),
+                   dispatch_get_main_queue(), ^{
+        TKFocusMonitor *strongSelf = weakSelf;
+        if (!strongSelf) return;
+        strongSelf->_reconcilePending = NO;
+        [strongSelf reconcileHardwareKeyboards];
+    });
+}
+
 - (void)startHIDMonitors {
     if (!_kbdHidManager) {
         _kbdHidManager = IOHIDManagerCreate(kCFAllocatorDefault, kIOHIDOptionsTypeNone);
@@ -293,13 +323,29 @@ static void hidTouchInputCallback(void *ctx, IOReturn res, void *sender, IOHIDVa
             fprintf(stderr, "[TKFocusMonitor] Initial hardware keyboards=%lu\n",
                     (unsigned long)_physicalKeyboards.count);
             fflush(stderr);
+        }
+    }
 
-            if (!_kbdReconcileTimer) {
-                __weak typeof(self) weakSelf = self;
-                _kbdReconcileTimer = [NSTimer scheduledTimerWithTimeInterval:1.5 repeats:YES block:^(NSTimer * _Nonnull t) {
-                    (void)t;
-                    [weakSelf reconcileHardwareKeyboards];
-                }];
+    if (!_ioNotifyPort) {
+        _ioNotifyPort = IONotificationPortCreate(kIOMainPortDefault);
+        if (_ioNotifyPort) {
+            CFRunLoopSourceRef src = IONotificationPortGetRunLoopSource(_ioNotifyPort);
+            if (src) {
+                CFRunLoopAddSource(CFRunLoopGetMain(), src, kCFRunLoopCommonModes);
+            }
+            CFMutableDictionaryRef mAdd = IOServiceMatching("IOHIDDevice");
+            if (mAdd && IOServiceAddMatchingNotification(_ioNotifyPort, kIOMatchedNotification, mAdd,
+                                                         ioHidServiceNotifyCallback, (__bridge void *)self,
+                                                         &_ioAddedIter) == KERN_SUCCESS) {
+                io_object_t obj;
+                while ((obj = IOIteratorNext(_ioAddedIter)) != IO_OBJECT_NULL) IOObjectRelease(obj);
+            }
+            CFMutableDictionaryRef mRem = IOServiceMatching("IOHIDDevice");
+            if (mRem && IOServiceAddMatchingNotification(_ioNotifyPort, kIOTerminatedNotification, mRem,
+                                                         ioHidServiceNotifyCallback, (__bridge void *)self,
+                                                         &_ioRemovedIter) == KERN_SUCCESS) {
+                io_object_t obj;
+                while ((obj = IOIteratorNext(_ioRemovedIter)) != IO_OBJECT_NULL) IOObjectRelease(obj);
             }
         }
     }
@@ -322,8 +368,19 @@ static void hidTouchInputCallback(void *ctx, IOReturn res, void *sender, IOHIDVa
 }
 
 - (void)stopHIDMonitors {
-    [_kbdReconcileTimer invalidate];
-    _kbdReconcileTimer = nil;
+    if (_ioAddedIter != IO_OBJECT_NULL) {
+        IOObjectRelease(_ioAddedIter);
+        _ioAddedIter = IO_OBJECT_NULL;
+    }
+    if (_ioRemovedIter != IO_OBJECT_NULL) {
+        IOObjectRelease(_ioRemovedIter);
+        _ioRemovedIter = IO_OBJECT_NULL;
+    }
+    if (_ioNotifyPort) {
+        IONotificationPortDestroy(_ioNotifyPort);
+        _ioNotifyPort = NULL;
+    }
+    _reconcilePending = NO;
     if (_kbdHidManager) {
         IOHIDManagerUnscheduleFromRunLoop(_kbdHidManager, CFRunLoopGetMain(), kCFRunLoopCommonModes);
         IOHIDManagerClose(_kbdHidManager, kIOHIDOptionsTypeNone);
