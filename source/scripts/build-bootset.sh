@@ -203,8 +203,9 @@ if not extra_cdhashes and mb == "26C62":
         bytes.fromhex("c83d0be971b623edbbeb001cfa9c9bdb7c5688b0"),
     ]
 elif not extra_cdhashes and mb == "26C91":
-    # Deterministic SHA-256 cdhashes of tools/patch_dsc.py-patched 26C91 subcaches (.01, .07, .13, .15, .17)
+    # Deterministic SHA-256 cdhashes of tools/patch_dsc.py-patched 26C91 subcaches (.01 [47-bit & 43-bit], .07, .13, .15, .17)
     extra_cdhashes = [
+        bytes.fromhex("8c136aa7827ea79ba9835a47d96e269f51ab958d"),
         bytes.fromhex("4cb25bead4cad29283a1b1eaa0f6ca945d918adb"),
         bytes.fromhex("760ab1796be46ac66683e30e54d54691626554b5"),
         bytes.fromhex("9d72595b81714a9709eb4077da683b7245368a69"),
@@ -219,7 +220,7 @@ if dbg_src.is_file() and dbg_ent.is_file():
     dbg_out = repo / "out/tools/debugserver"
     dbg_out.parent.mkdir(parents=True, exist_ok=True)
     if not dbg_out.is_file() or dbg_ent.stat().st_mtime > dbg_out.stat().st_mtime:
-        shutil.copy2(dbg_src, dbg_out)
+        shutil.copy(dbg_src, dbg_out)
         subprocess.run(
             ["/usr/bin/codesign", "-f", "-s", "-", "--timestamp=none", "--entitlements", str(dbg_ent), str(dbg_out)],
             check=True,

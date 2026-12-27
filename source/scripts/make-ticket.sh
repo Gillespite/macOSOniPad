@@ -65,7 +65,7 @@ for rel in sorted(paths):
     target.parent.mkdir(parents=True, exist_ok=True)
     real = src / rel
     if real.is_file() and real.stat().st_size < 50 * 1024 * 1024:
-        shutil.copy2(real, target)
+        shutil.copy(real, target)
     else:
         target.touch()
 print(f"[*] Created TSS stub with {len(paths)} manifest paths at {dst}")

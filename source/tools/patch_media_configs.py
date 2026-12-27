@@ -207,7 +207,7 @@ def _patch_macaudio_no_tail_echo(target: Path, transplanted_dir: Path | None) ->
     # Remove any legacy .orig inside the bundle (codesign --strict rejects stray Mach-Os).
     legacy_orig = ma_path.with_suffix(".orig")
     if legacy_orig.exists():
-        shutil.copy2(legacy_orig, ma_path)
+        shutil.copy(legacy_orig, ma_path)
         legacy_orig.unlink()
     data = bytearray(ma_path.read_bytes())
 
@@ -288,7 +288,7 @@ def _patch_macaudio_no_tail_echo(target: Path, transplanted_dir: Path | None) ->
     if patched == 0:
         if transplanted_dir is not None and ma_path.is_file():
             transplanted_dir.mkdir(parents=True, exist_ok=True)
-            shutil.copy2(ma_path, transplanted_dir / "MacAudio")
+            shutil.copy(ma_path, transplanted_dir / "MacAudio")
         print("[audio] OK: MacAudio setDelayedStopIO: already patched (0 sites remaining)")
         return
 
@@ -307,7 +307,7 @@ def _patch_macaudio_no_tail_echo(target: Path, transplanted_dir: Path | None) ->
         subprocess.run(cs_cmd, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         if transplanted_dir is not None:
             transplanted_dir.mkdir(parents=True, exist_ok=True)
-            shutil.copy2(ma_path, transplanted_dir / "MacAudio")
+            shutil.copy(ma_path, transplanted_dir / "MacAudio")
     print(f"[audio] OK: patched MacAudio setDelayedStopIO: 1 -> 0 ({patched} sites, eliminates tail echo)")
 
 
@@ -355,7 +355,7 @@ def stage_audio(
         for ir_src in sorted(ir_dir.glob("*.ir")):
             ir_dst = target / f"System/Library/Audio/Tunings/IRs/{bd_up}/{ir_src.name}"
             ir_dst.parent.mkdir(parents=True, exist_ok=True)
-            shutil.copy2(ir_src, ir_dst)
+            shutil.copy(ir_src, ir_dst)
 
     spk_src = spk_matches[0].read_text(encoding="utf-8")
     (dst_vad / f"{spk_pfx}_speaker_general_mac.dspg").write_text(
@@ -371,7 +371,7 @@ def stage_audio(
     if gdb_path.is_file():
         orig = gdb_path.with_suffix(".plist.orig")
         if not orig.exists():
-            shutil.copy2(gdb_path, orig)
+            shutil.copy(gdb_path, orig)
         with orig.open("rb") as f:
             db = plistlib.load(f)
 
@@ -468,7 +468,7 @@ def stage_camera(
         for fn in ("AVCaptureSession.plist", "CameraSetup.plist"):
             src = ipad_bd / fn
             if src.is_file():
-                shutil.copy2(src, dst_bd / fn)
+                shutil.copy(src, dst_bd / fn)
         ap_link = res_dir / f"{bd_up}AP"
         if ap_link.is_symlink() or ap_link.exists():
             ap_link.unlink()
@@ -480,7 +480,7 @@ def stage_camera(
         if afpp_src.is_file():
             afpp_dst = target / f"System/Library/Isp/afpp/{bd_up.lower()}/ispane.afpp"
             afpp_dst.parent.mkdir(parents=True, exist_ok=True)
-            shutil.copy2(afpp_src, afpp_dst)
+            shutil.copy(afpp_src, afpp_dst)
     if not staged_cam_boards:
         print(f"[camera] WARN: no CMCapture board plists found under {ipad_root}")
 
@@ -494,7 +494,7 @@ def stage_camera(
     if reg_path.is_file():
         legacy_orig = reg_path.with_name(reg_path.name + ".orig")
         if legacy_orig.exists():
-            shutil.copy2(legacy_orig, reg_path)
+            shutil.copy(legacy_orig, reg_path)
             legacy_orig.unlink()
         with tempfile.TemporaryDirectory(prefix="cmio_reg_") as td:
             td_p = Path(td)
@@ -502,7 +502,7 @@ def stage_camera(
             ent = td_p / "ent.plist"
             info = subprocess.check_output(["lipo", "-info", str(reg_path)], text=True)
             if "Non-fat" in info:
-                shutil.copy2(reg_path, thin)
+                shutil.copy(reg_path, thin)
             else:
                 subprocess.run(["lipo", "-thin", "arm64e", str(reg_path), "-output", str(thin)], check=True)
             buf = bytearray(thin.read_bytes())
@@ -550,11 +550,11 @@ def stage_camera(
                 cs_cmd += ["--entitlements", str(ent)]
             cs_cmd.append(str(thin))
             subprocess.run(cs_cmd, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-            shutil.copy2(thin, reg_path)
+            shutil.copy(thin, reg_path)
             os.chmod(reg_path, 0o755)
             if transplanted_dir is not None:
                 transplanted_dir.mkdir(parents=True, exist_ok=True)
-                shutil.copy2(thin, transplanted_dir / reg_path.name)
+                shutil.copy(thin, transplanted_dir / reg_path.name)
     print(f"[camera] OK: staged CMCapture plists ({','.join(staged_cam_boards) or 'none'}), ispane.afpp, and patched registerassistantservice")
 
 
@@ -566,7 +566,7 @@ def stage_mconnector(target: Path, ipad_root: Path) -> None:
         dst_mc.mkdir(parents=True, exist_ok=True)
         for afu_src in sorted(mc_dir.glob("*.afu")):
             if afu_src.is_file():
-                shutil.copy2(afu_src, dst_mc / afu_src.name)
+                shutil.copy(afu_src, dst_mc / afu_src.name)
                 staged_afus.append(afu_src.name)
 
     ipad_plist = (
@@ -580,7 +580,7 @@ def stage_mconnector(target: Path, ipad_root: Path) -> None:
     if ipad_plist.is_file() and mac_plist.is_file():
         legacy_orig = mac_plist.with_suffix(".plist.orig")
         if legacy_orig.exists():
-            shutil.copy2(legacy_orig, mac_plist)
+            shutil.copy(legacy_orig, mac_plist)
             legacy_orig.unlink()
         with ipad_plist.open("rb") as f:
             ipl = plistlib.load(f)

@@ -519,21 +519,13 @@ static uint32_t dbt_estimate_bytes(const uint32_t *orig, uint32_t n_insns) {
 }
 
 static struct dbt_slab *dbt_get_slab(struct dbt_state *s, void *map, uint64_t page_va, uint32_t need_bytes) {
-    /* Round reservation up to full 16 KiB slab pages so every translated code page gets
-     * fresh, never-yet-executed RW- slab page(s) that transition RW- -> R-X ONCE and are
-     * never flipped back to RW- (100% lock-free & race-free for existing stubs). */
-    uint32_t need_pgs = (need_bytes + (uint32_t)DBT_PAGE_SIZE - 1u) & ~((uint32_t)DBT_PAGE_SIZE - 1u);
-    if (need_pgs < (uint32_t)DBT_PAGE_SIZE) need_pgs = (uint32_t)DBT_PAGE_SIZE;
-
-    /* 1. Try existing slab for this map within B imm26 range, verified by 64-bit magic header */
+    /* 1. Try existing slab for this map within B imm26 range, verified by 64-bit magic header.
+     * Pack stubs densely (4-byte aligned) so a single 256 KiB slab holds 200+ translated pages. */
     for (uint32_t i = 0u; i < DBT_SLAB_MAX; i++) {
         struct dbt_slab *sl = &s->slabs[i];
         if (sl->map != map || sl->base == 0ULL) continue;
         if (!dbt_in_branch_range(page_va, sl->base, sl->size)) continue;
-        uint32_t req = (sl->used == 0u)
-            ? ((need_bytes + DBT_SLAB_HDR_SIZE + (uint32_t)DBT_PAGE_SIZE - 1u) & ~((uint32_t)DBT_PAGE_SIZE - 1u))
-            : need_pgs;
-        if ((uint64_t)sl->used + (uint64_t)req > (uint64_t)sl->size) continue;
+        if ((uint64_t)sl->used + (uint64_t)need_bytes > (uint64_t)sl->size) continue;
         uint64_t hdr = 0ULL;
         if (copyin(sl->base, &hdr, 8ULL) == 0 && hdr == sl->magic) {
             return sl;
@@ -543,15 +535,12 @@ static struct dbt_slab *dbt_get_slab(struct dbt_state *s, void *map, uint64_t pa
         sl->base = 0ULL;
     }
 
-    /* 2. Allocate a fresh RW- slab within +-127.875 MiB: try 256 KiB -> 64 KiB.
-     * Unused pages stay RW- until claimed, avoiding both 16 KiB probe storms and
-     * any R-X -> RW- transitions. */
-    uint32_t req0 = (need_bytes + DBT_SLAB_HDR_SIZE + (uint32_t)DBT_PAGE_SIZE - 1u) & ~((uint32_t)DBT_PAGE_SIZE - 1u);
+    /* 2. Allocate a fresh R-X slab within +-127.875 MiB: try 256 KiB -> 64 KiB */
     uint64_t found = 0ULL;
     uint32_t found_sz = 0u;
     for (uint32_t si = 0u; si < 2u && !found; si++) {
         uint32_t sz = (si == 0u) ? 0x40000u : 0x10000u;
-        if (sz < req0) continue;
+        if ((uint64_t)sz < (uint64_t)need_bytes + DBT_SLAB_HDR_SIZE) continue;
         uint64_t base_align = page_va & ~((uint64_t)sz - 1ULL);
         uint64_t max_step = 0x07FC0000ULL - (uint64_t)sz;
         for (uint64_t step = (uint64_t)sz; step <= max_step; step += (uint64_t)sz) {
@@ -577,12 +566,13 @@ static struct dbt_slab *dbt_get_slab(struct dbt_state *s, void *map, uint64_t pa
 
     uint64_t magic = DBT_MAGIC_BASE | (++s->gen & 0x00FFFFFFULL);
     uint64_t hdr2[2] = { magic, 0ULL };
-    if (copyout(hdr2, found, 16ULL) != 0) {
+    if (copyout(hdr2, found, 16ULL) != 0 ||
+        mach_vm_protect(map, found, (uint64_t)found_sz, 0, 5 /* VM_PROT_READ | VM_PROT_EXECUTE */) != 0) {
         (void)mach_vm_deallocate(map, found, (uint64_t)found_sz);
         return NULL;
     }
 
-    /* Record in slab table (prefer empty slot, else round-robin); used=0 means page 0 is still RW- */
+    /* Record in slab table (prefer empty slot, else round-robin) */
     uint32_t slot = s->slab_rr++ & (DBT_SLAB_MAX - 1u);
     for (uint32_t i = 0u; i < DBT_SLAB_MAX; i++) {
         if (s->slabs[i].base == 0ULL) { slot = i; break; }
@@ -591,7 +581,7 @@ static struct dbt_slab *dbt_get_slab(struct dbt_state *s, void *map, uint64_t pa
     sl->map   = map;
     sl->base  = found;
     sl->magic = magic;
-    sl->used  = 0u;
+    sl->used  = DBT_SLAB_HDR_SIZE;
     sl->size  = found_sz;
     return sl;
 }
@@ -681,12 +671,9 @@ int arm64_dbt_try_translate(uint64_t pc, uint32_t w) {
         pe->state = 5u;
         goto out;
     }
-    uint32_t hdr_off = (sl->used == 0u) ? DBT_SLAB_HDR_SIZE : 0u;
-    uint32_t avail_bytes = sl->size - sl->used - hdr_off;
-    uint32_t avail_insns = avail_bytes >> 2;
+    uint32_t avail_insns = (uint32_t)(((uint64_t)sl->size - (uint64_t)sl->used) >> 2);
     if (avail_insns > DBT_STUB_BUF_INSNS) avail_insns = DBT_STUB_BUF_INSNS;
-    uint64_t spg_start = sl->base + (uint64_t)sl->used;
-    uint64_t stub_va   = spg_start + (uint64_t)hdr_off;
+    uint64_t stub_va = sl->base + (uint64_t)sl->used;
 
     uint32_t n_tr = 0u;
     uint32_t stub_insns = dbt_translate_page_buf(
@@ -697,37 +684,44 @@ int arm64_dbt_try_translate(uint64_t pc, uint32_t w) {
         goto out;
     }
 
-    /* 1. Publish stubs into fresh, never-yet-executed RW- slab page(s) and flip RW- -> R-X ONCE.
-     * Done completely OUTSIDE task_suspend_internal — zero threads can reference these pages yet,
-     * and existing R-X slab pages are NEVER flipped back to RW-. */
-    uint64_t stub_bytes = (uint64_t)stub_insns * 4ULL;
-    uint64_t spg_len    = ((uint64_t)hdr_off + stub_bytes + DBT_PAGE_SIZE - 1ULL) & ~(DBT_PAGE_SIZE - 1ULL);
-    if (copyout(s->stub_buf, stub_va, stub_bytes) != 0) {
-        pe->state = 5u;
-        goto out;
-    }
-    for (uint64_t pg = spg_start; pg < spg_start + spg_len; pg += DBT_PAGE_SIZE) {
-        dbt_flush_user_page(pg);
-    }
-    if (mach_vm_protect(map, spg_start, spg_len, 0, 5 /* VM_PROT_READ | VM_PROT_EXECUTE */) != 0) {
-        pe->state = 5u;
-        goto out;
-    }
-    sl->used += (uint32_t)spg_len;
-
-    /* 2. Minimal suspend window ONLY for in-RAM COW of page_va (already resident from copyin above). */
+    /* Pause sibling threads (task_suspend_internal calls task_hold_locked + task_wait_locked),
+     * then perform pure W^X updates to the slab tail page(s) and page_va. */
     if (task_suspend_internal(task) != 0) goto out;
 
-    int kr = mach_vm_protect(map, page_va, DBT_PAGE_SIZE, 0, 0x13 /* VM_PROT_READ | VM_PROT_WRITE | VM_PROT_COPY */);
-    if (kr == 0) {
-        if (copyout(s->patched_buf, page_va, DBT_PAGE_SIZE) == 0) {
-            dbt_flush_user_page(page_va);
-            if (mach_vm_protect(map, page_va, DBT_PAGE_SIZE, 0, 5 /* VM_PROT_READ | VM_PROT_EXECUTE */) == 0) {
-                pe->state = 4u;
-                rc = 1;
+    uint64_t stub_bytes = (uint64_t)stub_insns * 4ULL;
+    uint64_t spg_start  = stub_va & ~(DBT_PAGE_SIZE - 1ULL);
+    uint64_t spg_end    = (stub_va + stub_bytes + DBT_PAGE_SIZE - 1ULL) & ~(DBT_PAGE_SIZE - 1ULL);
+    uint64_t spg_len    = spg_end - spg_start;
+
+    int slab_ok = 0;
+    if (mach_vm_protect(map, spg_start, spg_len, 0, 3 /* VM_PROT_READ | VM_PROT_WRITE */) == 0) {
+        if (copyout(s->stub_buf, stub_va, stub_bytes) == 0) {
+            for (uint64_t pg = spg_start; pg < spg_end; pg += DBT_PAGE_SIZE) {
+                dbt_flush_user_page(pg);
+            }
+            if (mach_vm_protect(map, spg_start, spg_len, 0, 5 /* VM_PROT_READ | VM_PROT_EXECUTE */) == 0) {
+                slab_ok = 1;
             }
         } else {
-            (void)mach_vm_protect(map, page_va, DBT_PAGE_SIZE, 0, 5);
+            (void)mach_vm_protect(map, spg_start, spg_len, 0, 5);
+        }
+    }
+
+    if (slab_ok) {
+        int kr = mach_vm_protect(map, page_va, DBT_PAGE_SIZE, 0, 0x13 /* VM_PROT_READ | VM_PROT_WRITE | VM_PROT_COPY */);
+        if (kr == 0) {
+            if (copyout(s->patched_buf, page_va, DBT_PAGE_SIZE) == 0) {
+                dbt_flush_user_page(page_va);
+                if (mach_vm_protect(map, page_va, DBT_PAGE_SIZE, 0, 5 /* VM_PROT_READ | VM_PROT_EXECUTE */) == 0) {
+                    sl->used += stub_insns * 4u;
+                    pe->state = 4u;
+                    rc = 1;
+                }
+            } else {
+                (void)mach_vm_protect(map, page_va, DBT_PAGE_SIZE, 0, 5);
+            }
+        } else {
+            pe->state = 5u;
         }
     } else {
         pe->state = 5u;

@@ -519,7 +519,7 @@ if __name__ == "__main__":
         dst = Path(args.output) if args.output else p
         if dst != p:
             dst.parent.mkdir(parents=True, exist_ok=True)
-            shutil.copy2(p, dst)
+            shutil.copy(p, dst)
         print(f"Retagging {dst} -> PLATFORM_MACOS...")
         retag_macho(
             dst,

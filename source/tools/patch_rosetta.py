@@ -438,7 +438,10 @@ def build_aot_shared_caches(
     work_dir = Path(tempfile.mkdtemp(prefix="aot_sc_build_"))
     try:
         helper = work_dir / "oahd-helper"
-        shutil.copy2(oahd_helper_src, helper)
+        # Use copy() rather than copy2(): /usr/libexec/rosetta/oahd-helper carries
+        # SF_RESTRICTED, which causes shutil.copystat() -> os.chflags() to fail with
+        # PermissionError (EPERM) on SIP-enabled Macs.
+        shutil.copy(oahd_helper_src, helper)
         subprocess.run(
             [
                 "install_name_tool",

@@ -434,6 +434,7 @@ def patch_dsc_dir(
     cdhash_out: Path | None = None,
     ref_dsc: Path | None = None,
     ipsw_bin: str | None = None,
+    narrow_isa_mask: bool = False,
 ) -> dict[str, str]:
     ipsw = ipsw_bin or os.environ.get("DSC_IPSW") or shutil.which("ipsw") or "/opt/homebrew/bin/ipsw"
     subcaches = _index_subcaches(dsc_dir)
@@ -497,40 +498,69 @@ def patch_dsc_dir(
         # (rosetta_cave.c) for both arm64e and x86_64, so subcache .05 stays pristine stock Apple.
 
         # 2. libobjc.A.dylib + libswiftCore.dylib: narrow 47-bit ISA/FAST_DATA mask
-        #    (#0x7ffffffffff8, bits 46..3) -> 43-bit (#0x7fffffffff8, bits 42..3) for 43-bit VA SoCs
-        #    hardware where TCR_EL1.T0SZ=21 puts PAC signature bits in [55:43].
-        for img_path in ("/usr/lib/libobjc.A.dylib", "/usr/lib/swift/libswiftCore.dylib"):
-            t_start, t_end = _find_dsc_image_text_range(ref, subcaches, img_path)
-            p_img, foff_img = _locate_va(subcaches, t_start)
-            t_len = t_end - t_start
-            f_img = get_fh(p_img)
-            f_img.seek(foff_img)
-            buf = bytearray(f_img.read(t_len))
-            patched_cnt = 0
-            already_cnt = 0
-            first_already_off: int | None = None
-            for o in range(0, t_len, 4):
-                w = struct.unpack_from("<I", buf, o)[0]
-                op_masked = w & 0x9FFFFC00
-                # Matches 64-bit AND (0x92), ORR/MOV (0xb2), ANDS (0xf2) with N=1, immr=61, imms=43 (#0x7ffffffffff8)
-                if op_masked == 0x927DAC00 and (w >> 24) in (0x92, 0xB2, 0xF2):
-                    struct.pack_into("<I", buf, o, w - 0x1000)  # imms 43 -> 39 (#0x7fffffffff8)
-                    mark_dirty(p_img, foff_img + o, 4)
-                    patched_cnt += 1
-                elif op_masked == 0x927D9C00 and (w >> 24) in (0x92, 0xB2, 0xF2):
-                    if first_already_off is None:
-                        first_already_off = foff_img + o
-                    already_cnt += 1
-            if patched_cnt:
+        #    (#0x7ffffffffff8, bits 46..3) -> 43-bit (#0x7fffffffff8, bits 42..3) ONLY for
+        #    39/43-bit VA SoCs (e.g. A12 T8020 where TCR_EL1.T0SZ=25/21 puts PAC bits below bit 47).
+        #    A12X/A12Z (T8027) runs full 47-bit VA (T0SZ=17, matching A12Z Mac DTK) with NanoZone
+        #    at 0x6000_0000_0000 (bits 45..46 set), so narrowing ISA_MASK there corrupts NanoZone
+        #    ObjC class pointers (e.g. Geekbench 5 SIGSEGV in libobjc!originalMetaclassOf).
+        if narrow_isa_mask:
+            for img_path in ("/usr/lib/libobjc.A.dylib", "/usr/lib/swift/libswiftCore.dylib"):
+                t_start, t_end = _find_dsc_image_text_range(ref, subcaches, img_path)
+                p_img, foff_img = _locate_va(subcaches, t_start)
+                t_len = t_end - t_start
+                f_img = get_fh(p_img)
                 f_img.seek(foff_img)
-                f_img.write(buf)
-                print(f"  [OK] {Path(img_path).name:24s}: narrowed {patched_cnt} 47-bit ISA_MASK -> 43-bit (#0x7fffffffff8)")
-            elif already_cnt:
-                assert first_already_off is not None
-                mark_dirty(p_img, first_already_off, 4)
-                print(f"  [SKIP] {Path(img_path).name:22s}: already 43-bit ({already_cnt} sites)")
-            else:
-                raise LookupError(f"Found 0 47-bit ISA_MASK sites in {img_path} ({t_start:#x}..{t_end:#x})")
+                buf = bytearray(f_img.read(t_len))
+                patched_cnt = 0
+                already_cnt = 0
+                first_already_off: int | None = None
+                for o in range(0, t_len, 4):
+                    w = struct.unpack_from("<I", buf, o)[0]
+                    op_masked = w & 0x9FFFFC00
+                    # Matches 64-bit AND (0x92), ORR/MOV (0xb2), ANDS (0xf2) with N=1, immr=61, imms=43 (#0x7ffffffffff8)
+                    if op_masked == 0x927DAC00 and (w >> 24) in (0x92, 0xB2, 0xF2):
+                        struct.pack_into("<I", buf, o, w - 0x1000)  # imms 43 -> 39 (#0x7fffffffff8)
+                        mark_dirty(p_img, foff_img + o, 4)
+                        patched_cnt += 1
+                    elif op_masked == 0x927D9C00 and (w >> 24) in (0x92, 0xB2, 0xF2):
+                        if first_already_off is None:
+                            first_already_off = foff_img + o
+                        already_cnt += 1
+                if patched_cnt:
+                    f_img.seek(foff_img)
+                    f_img.write(buf)
+                    print(f"  [OK] {Path(img_path).name:24s}: narrowed {patched_cnt} 47-bit ISA_MASK -> 43-bit (#0x7fffffffff8)")
+                elif already_cnt:
+                    assert first_already_off is not None
+                    mark_dirty(p_img, first_already_off, 4)
+                    print(f"  [SKIP] {Path(img_path).name:22s}: already 43-bit ({already_cnt} sites)")
+                else:
+                    raise LookupError(f"Found 0 47-bit ISA_MASK sites in {img_path} ({t_start:#x}..{t_end:#x})")
+        else:
+            for img_path in ("/usr/lib/libobjc.A.dylib", "/usr/lib/swift/libswiftCore.dylib"):
+                t_start, t_end = _find_dsc_image_text_range(ref, subcaches, img_path)
+                p_img, foff_img = _locate_va(subcaches, t_start)
+                t_len = t_end - t_start
+                f_img = get_fh(p_img)
+                f_img.seek(foff_img)
+                buf = bytearray(f_img.read(t_len))
+                restored_cnt = 0
+                already47_cnt = 0
+                for o in range(0, t_len, 4):
+                    w = struct.unpack_from("<I", buf, o)[0]
+                    op_masked = w & 0x9FFFFC00
+                    if op_masked == 0x927D9C00 and (w >> 24) in (0x92, 0xB2, 0xF2):
+                        struct.pack_into("<I", buf, o, w + 0x1000)  # restore imms 39 -> 43 (#0x7ffffffffff8)
+                        mark_dirty(p_img, foff_img + o, 4)
+                        restored_cnt += 1
+                    elif op_masked == 0x927DAC00 and (w >> 24) in (0x92, 0xB2, 0xF2):
+                        already47_cnt += 1
+                if restored_cnt:
+                    f_img.seek(foff_img)
+                    f_img.write(buf)
+                    print(f"  [OK] {Path(img_path).name:24s}: restored {restored_cnt} 43-bit -> 47-bit ISA_MASK (#0x7ffffffffff8)")
+                else:
+                    print(f"  [OK] {Path(img_path).name:24s}: stock 47-bit ISA_MASK ({already47_cnt} sites)")
 
         # 6. SkyLight.framework: _WSInitialize — tolerate missing legacy IOHIDSystem without -virtualonly
         #    so sCGXEventTap[0] = paciza(sHIDContinuation) and CGSMouseStateCreate still initialize.
@@ -1153,8 +1183,9 @@ def main() -> None:
     ap.add_argument("dsc_dir", type=Path, help="Directory containing staged dyld_shared_cache_arm64e.*")
     ap.add_argument("--ref-dsc", type=Path, default=None, help="Full reference DSC (for --minimal-test subsets)")
     ap.add_argument("--cdhash-out", type=Path, default=None, help="Output file for updated 20-byte hex cdhashes")
+    ap.add_argument("--narrow-isa-mask", action="store_true", help="Narrow 47-bit ISA_MASK -> 43-bit (for 39/43-bit T0SZ SoCs only)")
     args = ap.parse_args()
-    patch_dsc_dir(args.dsc_dir, args.cdhash_out, ref_dsc=args.ref_dsc)
+    patch_dsc_dir(args.dsc_dir, args.cdhash_out, ref_dsc=args.ref_dsc, narrow_isa_mask=args.narrow_isa_mask)
 
 
 if __name__ == "__main__":
