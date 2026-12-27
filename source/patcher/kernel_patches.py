@@ -6649,7 +6649,8 @@ def patch_audit_and_csrctl_cave(
     dbt_budget = 0x2800
     dbt_syms: dict[str, int] = {}
     dbt_req = (
-        "_current_task", "_get_task_map", "_mach_vm_allocate", "_mach_vm_protect",
+        "_current_task", "_current_proc", "_proc_pid", "_get_task_map",
+        "_mach_vm_allocate", "_mach_vm_deallocate", "_mach_vm_protect",
         "_task_suspend_internal", "_task_resume_internal", "_kalloc_data",
     )
     dbt_sm: dict[str, int] = {}
@@ -6677,8 +6678,11 @@ def patch_audit_and_csrctl_cave(
             data_va=dbt_data_va,
             externals={
                 "current_task": dbt_sm["_current_task"],
+                "current_proc": dbt_sm["_current_proc"],
+                "proc_pid": dbt_sm["_proc_pid"],
                 "get_task_map": dbt_sm["_get_task_map"],
                 "mach_vm_allocate": dbt_sm["_mach_vm_allocate"],
+                "mach_vm_deallocate": dbt_sm["_mach_vm_deallocate"],
                 "mach_vm_protect": dbt_sm["_mach_vm_protect"],
                 "task_suspend_internal": dbt_sm["_task_suspend_internal"],
                 "task_resume_internal": dbt_sm["_task_resume_internal"],
