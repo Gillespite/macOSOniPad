@@ -736,6 +736,8 @@ static __attribute__((noinline, minsize)) int lrcpc2_step_bridge(char *st, uint3
     return 0;
 }
 
+extern int arm64_dbt_try_translate(uint64_t pc, uint32_t w);
+
 static __attribute__((noinline, minsize)) uint64_t lrcpc2_stlur_batch(char *st, uint64_t pc) {
     uint32_t rem = (uint32_t)((0x4000u - (uint32_t)(pc & 0x3FFFu)) >> 2);
     if (rem > 32u) rem = 32u;
@@ -773,6 +775,10 @@ int emulate_arm64_fhm_el0(void *state_ptr) {
     uint64_t pc = *(const uint64_t *)(st + 0x108u);
     uint32_t w = 0;
     if (copyin_atomic32(pc, &w) != 0) return 0;
+
+    /* Universal on-demand dynamic binary translator (LRCPC2 / DotProd / SHA3 / FHM):
+     * Translates hot 16 KiB R-X pages into native ARMv8.3-A stubs; on hit, re-execute pc! */
+    if (arm64_dbt_try_translate(pc, w)) return 1;
 
     /* 0. Fast-path FEAT_LRCPC2 (STLUR* / LDAPUR*) at the very front of the EC=0x00 chain:
      *    Zero stack arrays on entry! Inline fast path for aligned 32-bit LDAPUR (70% of

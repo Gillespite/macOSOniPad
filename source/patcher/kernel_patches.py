@@ -6645,12 +6645,74 @@ def patch_audit_and_csrctl_cave(
             note=f"Bare-metal EL0_64_SYNC fast path (LDAPUR*/STLUR*/FlagM) -> {el0_fast_syms['el0_64_sync_fast']:#x}",
         )
 
+    dbt_src = cave_src.parent / "arm64_dbt_cave.c"
+    dbt_budget = 0x2800
+    dbt_syms: dict[str, int] = {}
+    dbt_req = (
+        "_current_task", "_get_task_map", "_mach_vm_allocate", "_mach_vm_protect",
+        "_task_suspend_internal", "_task_resume_internal", "_kalloc_data",
+    )
+    dbt_sm: dict[str, int] = {}
+    if fk.source_path:
+        try:
+            import json as _json
+            _sym_p = resolve_symmap_path(fk.source_path)
+            if _sym_p.is_file():
+                _sm = _json.loads(_sym_p.read_text())
+                dbt_sm = _sm.get("symbols", _sm)
+        except Exception:
+            dbt_sm = {}
+    if dbt_src.exists() and ptov_table_va is not None and all(k in dbt_sm for k in dbt_req):
+        if bb is not None and "__TEXT_EXEC" in bb.segments:
+            dbt_va = (bb.segments["__TEXT_EXEC"].vmaddr + 0x7800 + 15) & ~15
+            fk._allocated_caves.append((dbt_va, dbt_va + dbt_budget))
+            dbt_expected: bytes | None = None
+        else:
+            dbt_va = fk.allocate_exec_cave(dbt_budget, align=16, near_va=code_va)
+            dbt_expected = b"\x00" * dbt_budget
+        dbt_data_va = (data_va + bss_sz + 15) & ~15
+        dbt_code, dbt_syms, dbt_bss = compile_cave(
+            dbt_src,
+            code_va=dbt_va,
+            data_va=dbt_data_va,
+            externals={
+                "current_task": dbt_sm["_current_task"],
+                "get_task_map": dbt_sm["_get_task_map"],
+                "mach_vm_allocate": dbt_sm["_mach_vm_allocate"],
+                "mach_vm_protect": dbt_sm["_mach_vm_protect"],
+                "task_suspend_internal": dbt_sm["_task_suspend_internal"],
+                "task_resume_internal": dbt_sm["_task_resume_internal"],
+                "kalloc_data": dbt_sm["_kalloc_data"],
+                "copyin": copyin_va,
+                "copyout": copyout_va,
+                "ptov_table_sym": ptov_table_va,
+            },
+            extra_cflags=["-Os"],
+        )
+        if len(dbt_code) > dbt_budget or (dbt_data_va + dbt_bss) > (data_va + data_budget):
+            raise RuntimeError(
+                f"ARM64 DBT cave exceeded budget: code={len(dbt_code):#x}/{dbt_budget:#x}, bss={dbt_bss:#x}"
+            )
+        bss_sz = (dbt_data_va + dbt_bss) - data_va
+        fk.patch_bytes(
+            "cave.arm64_dbt_code",
+            dbt_va,
+            dbt_code,
+            expected=dbt_expected[: len(dbt_code)] if dbt_expected is not None else None,
+            note=f"Compiled {dbt_src.name} ({len(dbt_code)} B code, {dbt_bss} B bss, universal ARMv8.4+->v8.3 DBT)",
+        )
+    else:
+        raise RuntimeError(
+            f"ARM64 DBT missing prerequisites: src={dbt_src.exists()}, ptov={ptov_table_va}, "
+            f"missing_syms={[k for k in dbt_req if k not in dbt_sm]}"
+        )
+
     fhm_src = cave_src.parent / "arm64_emu_fhm_cave.c"
     fhm_budget = 0x6000
     if bb is not None and "__TEXT_EXEC" in bb.segments:
         # Place at +0xF000 of zero-rdep cellular baseband kext AppleConvergedIPCBBControl
         # (416 KiB ROX; +0x1000 sysv_shm, +0x3000 volfs, +0x4000 arm64_emu_ext,
-        # +0x5000 xml_ent, +0x7000 arm64_el0_fast, +0x7800..+0x9fff free/reserved for DBT,
+        # +0x5000 xml_ent, +0x7000 arm64_el0_fast, +0x7800 arm64_dbt,
         # +0xA000 nullfs_nvram, +0xB000 rosetta, +0xF000..+0x14fff arm64_emu_fhm)
         # and register in _allocated_caves so kextport skips these pages cleanly.
         fhm_va = (bb.segments["__TEXT_EXEC"].vmaddr + 0xF000 + 15) & ~15
@@ -6670,6 +6732,7 @@ def patch_audit_and_csrctl_cave(
             "ml_sign_thread_state": externals["ml_sign_thread_state"],
             "sleh_undef_prev_trampoline": ext_syms["arm64_emu_ext_trampoline"],
             "sleh_sync_clean_exit": externals["sleh_sync_clean_exit"],
+            "arm64_dbt_try_translate": dbt_syms["arm64_dbt_try_translate"],
         },
         extra_cflags=["-O2"],
     )

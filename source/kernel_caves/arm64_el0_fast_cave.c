@@ -83,6 +83,12 @@ __attribute__((naked)) void el0_64_sync_fast(void) {
         "cmp   w3, w2\n"
         "b.ne  .Lcheck_flagm\n"
 
+        /* Periodically (~1 in 64 windows, ~10us) hand off hot LDAPUR/STLUR pages to DBT */
+        "mrs   x4, cntvct_el0\n"
+        "lsr   x4, x4, #2\n"
+        "tst   x4, #0x3F\n"
+        "b.eq  .Lslow6\n"
+
         /* Validate (size, opc): reject (size==3 && opc>=2) and (size==2 && opc==3) */
         "lsr   w2, w1, #30\n"                  /* w2 = size (0..3) */
         "ubfx  w3, w1, #22, #2\n"              /* w3 = opc  (0..3) */
