@@ -6481,7 +6481,7 @@ def patch_audit_and_csrctl_cave(
     # 9. EL0 ARMv8.4/v8.5/v8.6 instruction emulator (FEAT_DIT, FEAT_SB, FEAT_ECV, FlagM, LRCPC2)
     #    + companion caves (FEAT_FRINTTS, FEAT_SHA512, FEAT_FHM) + rate-limited UART logger
     ext_src = cave_src.parent / "arm64_emu_ext_cave.c"
-    ext_budget = 0x880
+    ext_budget = 0x1000
     bb = fk.entries.get("com.apple.driver.AppleConvergedIPCBBControl")
     if bb is not None and "__TEXT_EXEC" in bb.segments:
         # Place at +0x4000 of zero-rdep cellular baseband kext AppleConvergedIPCBBControl
@@ -6494,13 +6494,14 @@ def patch_audit_and_csrctl_cave(
     else:
         ext_va = fk.allocate_exec_cave(ext_budget, align=16, near_va=code_va)
         ext_expected = b"\x00" * ext_budget
+    user_atomics = _find_user_atomics(fk)
     ext_code, ext_syms, ext_bss = compile_cave(
         ext_src,
         code_va=ext_va,
         data_va=data_va + bss_sz,
         externals={
             "copyin": copyin_va,
-            **_find_user_atomics(fk),
+            **user_atomics,
             "ml_sign_thread_state": externals["ml_sign_thread_state"],
             "jit_patch_insn": syms["jit_patch_insn"],
             "sleh_undef_prev_trampoline": syms["sleh_undef_emulate_trampoline"],
@@ -6516,12 +6517,141 @@ def patch_audit_and_csrctl_cave(
         expected=ext_expected[: len(ext_code)] if ext_expected is not None else None,
         note=f"Compiled {ext_src.name} ({len(ext_code)} B code, FEAT_FRINTTS/SHA512/LRCPC2)",
     )
+    # 9b. Bare-metal EL0_64_SYNC fast path (FEAT_LRCPC2 + FEAT_FlagM/FlagM2) &
+    #     native hardware-NEON acceleration kernels in +0x7000..+0x9FFF gap of AppleConvergedIPCBBControl
+    def _decode_adrp_add(va: int) -> int:
+        w0, w1 = fk.read_u32(va), fk.read_u32(va + 4)
+        if (w0 & 0x9F000000) != 0x90000000 or (w1 & 0xFFC00000) != 0x91000000:
+            raise LookupError(f"Expected adrp+add at {va:#x}: {w0:#x} {w1:#x}")
+        immlo = (w0 >> 29) & 3
+        immhi = (w0 >> 5) & 0x7FFFF
+        imm = (immhi << 2) | immlo
+        if imm & (1 << 20):
+            imm -= 1 << 21
+        return ((va & ~0xFFF) + (imm << 12)) + ((w1 >> 10) & 0xFFF)
+
+    def _decode_adrp_ldr64(va: int) -> int:
+        w0, w1 = fk.read_u32(va), fk.read_u32(va + 4)
+        if (w0 & 0x9F000000) != 0x90000000 or (w1 & 0xFFC00000) != 0xF9400000:
+            raise LookupError(f"Expected adrp+ldr64 at {va:#x}: {w0:#x} {w1:#x}")
+        immlo = (w0 >> 29) & 3
+        immhi = (w0 >> 5) & 0x7FFFF
+        imm = (immhi << 2) | immlo
+        if imm & (1 << 20):
+            imm -= 1 << 21
+        return ((va & ~0xFFF) + (imm << 12)) + (((w1 >> 10) & 0xFFF) * 8)
+
+    el0_fast_src = cave_src.parent / "arm64_el0_fast_cave.c"
+    el0_fast_budget = 0x800
+    el0_sync_va = fleh_sync_va = ptov_table_va = None
+    try:
+        p_str = fk.find_cstring(b"phystokv", "com.apple.kernel")
+        for xr in fk.find_adrp_add_xrefs(p_str, "com.apple.kernel"):
+            for va in range(xr - 0x80, xr, 4):
+                if (
+                    fk.read_u32(va + 8) == 0xEB090009
+                    and fk.read_u32(va + 0x24) == 0x8B090100
+                    and fk.read_u32(va + 0x28) == 0xD65F03C0
+                ):
+                    # Scan forward from ml_static_ptovirt entry to hit ptov_table[0] first:
+                    #   adrp x8, page ; ldr x10, [x8, #off+16] ; cbz x10, ... ; adrp x8, page ; add x8, x8, #off
+                    for back in range(0x200, 0x3C, -4):
+                        pv = va - back
+                        if (
+                            (fk.read_u32(pv) & 0x9F00001F) == 0x90000008
+                            and (fk.read_u32(pv + 4) & 0xFFC003FF) == 0xF940010A
+                            and (fk.read_u32(pv + 8) & 0xFF00001F) == 0xB400000A
+                            and (fk.read_u32(pv + 12) & 0x9F00001F) == 0x90000008
+                            and (fk.read_u32(pv + 16) & 0xFFC003FF) == 0x91000108
+                        ):
+                            cand_len = _decode_adrp_ldr64(pv)
+                            cand_tbl = _decode_adrp_add(pv + 12)
+                            if cand_len == cand_tbl + 16:
+                                ptov_table_va = cand_tbl
+                                break
+                    if ptov_table_va is not None:
+                        break
+            if ptov_table_va is not None:
+                break
+        te_k = fk.entries["com.apple.kernel"].segments["__TEXT_EXEC"]
+        te_bytes = bytes(fk.buf[te_k.fileoff : te_k.fileoff + te_k.filesize])
+        for off in range(8, len(te_bytes) - 4, 4):
+            w_v = int.from_bytes(te_bytes[off : off + 4], "little")
+            if (w_v & 0xFFFFFFE0) == 0xD518C000:
+                rt = w_v & 31
+                va = te_k.vmaddr + off
+                for back in range(4, 24, 4):
+                    w0 = fk.read_u32(va - back)
+                    if (w0 & 0x9F00001F) == (0x90000000 | rt):
+                        immlo = (w0 >> 29) & 3
+                        immhi = (w0 >> 5) & 0x7FFFF
+                        imm = (immhi << 2) | immlo
+                        if imm & (1 << 20):
+                            imm -= 1 << 21
+                        vbar = ((va - back) & ~0xFFF) + (imm << 12)
+                        cand = vbar + 0x400
+                        bw = fk.read_u32(cand)
+                        if (bw & 0xFC000000) == 0x14000000:
+                            disp = bw & 0x03FFFFFF
+                            if disp & (1 << 25):
+                                disp -= 1 << 26
+                            tgt = cand + disp * 4
+                            if tgt != cand and fk.read_u32(tgt) == 0xA9BF07E0 and fk.read_u32(tgt + 4) == 0xD5381000:
+                                el0_sync_va, fleh_sync_va = cand, tgt
+                                break
+                if el0_sync_va is not None:
+                    break
+    except LookupError:
+        pass
+
+    if (
+        el0_fast_src.exists()
+        and el0_sync_va is not None
+        and fleh_sync_va is not None
+        and ptov_table_va is not None
+    ):
+        if bb is not None and "__TEXT_EXEC" in bb.segments:
+            el0_fast_va = (bb.segments["__TEXT_EXEC"].vmaddr + 0x7000 + 15) & ~15
+            fk._allocated_caves.append((el0_fast_va, el0_fast_va + el0_fast_budget))
+            el0_fast_expected: bytes | None = None
+        else:
+            el0_fast_va = fk.allocate_exec_cave(el0_fast_budget, align=16, near_va=code_va)
+            el0_fast_expected = b"\x00" * el0_fast_budget
+        el0_fast_code, el0_fast_syms, el0_fast_bss = compile_cave(
+            el0_fast_src,
+            code_va=el0_fast_va,
+            data_va=data_va + bss_sz,
+            externals={
+                "fleh_synchronous_orig": fleh_sync_va,
+                "ptov_table_sym": ptov_table_va,
+            },
+        )
+        if len(el0_fast_code) > el0_fast_budget or el0_fast_bss != 0:
+            raise RuntimeError(
+                f"EL0 fast cave exceeded budget: code={len(el0_fast_code):#x}, bss={el0_fast_bss:#x}"
+            )
+        fk.patch_bytes(
+            "cave.arm64_el0_fast_code",
+            el0_fast_va,
+            el0_fast_code,
+            expected=el0_fast_expected[: len(el0_fast_code)] if el0_fast_expected is not None else None,
+            note=f"Compiled {el0_fast_src.name} ({len(el0_fast_code)} B code, bare-metal EL0_64_SYNC LRCPC2/FlagM)",
+        )
+        fk.patch_u32(
+            "arm64.el0_64_sync_fast_path",
+            el0_sync_va,
+            fk.encode_b(el0_sync_va, el0_fast_syms["el0_64_sync_fast"]),
+            expected_insn=fk.read_u32(el0_sync_va),
+            note=f"Bare-metal EL0_64_SYNC fast path (LDAPUR*/STLUR*/FlagM) -> {el0_fast_syms['el0_64_sync_fast']:#x}",
+        )
+
     fhm_src = cave_src.parent / "arm64_emu_fhm_cave.c"
-    fhm_budget = 0x4000
+    fhm_budget = 0x6000
     if bb is not None and "__TEXT_EXEC" in bb.segments:
         # Place at +0xF000 of zero-rdep cellular baseband kext AppleConvergedIPCBBControl
         # (416 KiB ROX; +0x1000 sysv_shm, +0x3000 volfs, +0x4000 arm64_emu_ext,
-        # +0x5000 xml_ent, +0xA000 nullfs_nvram, +0xB000 rosetta, +0xF000..+0x12fff arm64_emu_fhm)
+        # +0x5000 xml_ent, +0x7000 arm64_el0_fast, +0x7800..+0x9fff free/reserved for DBT,
+        # +0xA000 nullfs_nvram, +0xB000 rosetta, +0xF000..+0x14fff arm64_emu_fhm)
         # and register in _allocated_caves so kextport skips these pages cleanly.
         fhm_va = (bb.segments["__TEXT_EXEC"].vmaddr + 0xF000 + 15) & ~15
         fk._allocated_caves.append((fhm_va, fhm_va + fhm_budget))
@@ -6536,6 +6666,7 @@ def patch_audit_and_csrctl_cave(
         externals={
             "copyin": copyin_va,
             "copyout": copyout_va,
+            **user_atomics,
             "ml_sign_thread_state": externals["ml_sign_thread_state"],
             "sleh_undef_prev_trampoline": ext_syms["arm64_emu_ext_trampoline"],
             "sleh_sync_clean_exit": externals["sleh_sync_clean_exit"],

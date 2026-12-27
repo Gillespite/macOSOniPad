@@ -103,6 +103,7 @@ EXTRA_RECLAIM_BIDS: tuple[str, ...] = (
     "com.apple.driver.AppleConvergedIPCBBControl",
     "com.apple.driver.ApplePearlSEPDriver",
     "com.apple.driver.AppleBasebandI19",
+    "com.apple.driver.AppleStockholmControl",
 )
 
 # Non-IOKit / filesystem / security kexts that lack OSBundleRequired=Local-Root and

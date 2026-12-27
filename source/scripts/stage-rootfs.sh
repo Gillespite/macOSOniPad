@@ -345,9 +345,29 @@ RETAG_CACHE="$SCRATCH_DIR/retagged_g9g12_${IB}"
 mkdir -p "$RETAG_CACHE"
 
 if [ ! -f "$DSC_DIR/dyld_shared_cache_arm64e" ]; then
-    echo "[*] Extracting macOS ${MV} (${MB}) arm64e dyld_shared_cache..."
-    mkdir -p "$SCRATCH_DIR/dsc_mac_${MB}"
-    "$IPSW" extract --dyld --dyld-arch arm64e "$MAC_IPSW" -o "$SCRATCH_DIR/dsc_mac_${MB}"
+    FOUND_MAC_DSC="$(find "$SCRATCH_DIR/dsc_mac_${MB}" -maxdepth 2 -type f -name 'dyld_shared_cache_arm64e' 2>/dev/null | head -n 1 || true)"
+    if [ -n "$FOUND_MAC_DSC" ]; then
+        DSC_DIR="$(dirname "$FOUND_MAC_DSC")"
+    elif [ "$ATTACHED_SYSOS" -eq 1 ] && [ -f "$SYSOS_MNT/System/Library/dyld/dyld_shared_cache_arm64e" ]; then
+        echo "[*] Copying macOS ${MV} (${MB}) arm64e dyld_shared_cache from mounted Cryptex1,SystemOS DMG..."
+        DSC_TMP="$SCRATCH_DIR/dsc_mac_${MB}/.tmp_${MB}_$$"
+        rm -rf "$DSC_TMP"
+        mkdir -p "$DSC_TMP"
+        for f in "$SYSOS_MNT"/System/Library/dyld/dyld_shared_cache_arm64e*; do
+            base="$(basename "$f")"
+            [[ "$base" == ._* ]] && continue
+            [[ "$base" == *.symbols ]] && continue
+            cp "$f" "$DSC_TMP/$base"
+        done
+        rm -rf "$DSC_DIR"
+        mv "$DSC_TMP" "$DSC_DIR"
+    else
+        echo "[*] Extracting macOS ${MV} (${MB}) arm64e dyld_shared_cache..."
+        mkdir -p "$SCRATCH_DIR/dsc_mac_${MB}"
+        "$IPSW" extract --dyld --dyld-arch arm64e --device Macmini9,1 "$MAC_IPSW" -o "$SCRATCH_DIR/dsc_mac_${MB}"
+        FOUND_MAC_DSC="$(find "$SCRATCH_DIR/dsc_mac_${MB}" -maxdepth 2 -type f -name 'dyld_shared_cache_arm64e' 2>/dev/null | head -n 1 || true)"
+        [ -n "$FOUND_MAC_DSC" ] && DSC_DIR="$(dirname "$FOUND_MAC_DSC")"
+    fi
 fi
 if [ "$MINIMAL_TEST" -eq 1 ]; then
     echo "  [--minimal-test] Copying subcaches .01, .05, .07, .13, .15, & .17 to exercise tools/patch_dsc.py end-to-end..."
@@ -497,12 +517,20 @@ done
 
 # --- Transplant, uncache (LC_DYLD_CHAINED_FIXUPS), & retag ALL 4 iPadOS (${IB}) G9G12 Metal binaries ---
 echo "[6/9] Uncaching & retagging iPadOS ${IV} (${IB}) G9G12 Metal GPU stack..."
-IPAD_DSC="$SCRATCH_DIR/dsc_ipad_${IB}/${IB}__iPad8,9_10_11_12/dyld_shared_cache_arm64e"
-if [ ! -f "$IPAD_DSC" ]; then
+IPAD_DSC="$(find "$SCRATCH_DIR/dsc_ipad_${IB}" -maxdepth 2 -type f -name 'dyld_shared_cache_arm64e' 2>/dev/null | head -n 1 || true)"
+if [ -z "$IPAD_DSC" ] || [ ! -f "$IPAD_DSC" ]; then
     echo "[*] Extracting iPadOS ${IV} (${IB}) arm64e dyld_shared_cache..."
     mkdir -p "$SCRATCH_DIR/dsc_ipad_${IB}"
-    "$IPSW" extract --dyld --dyld-arch arm64e "$IPAD_IPSW" -o "$SCRATCH_DIR/dsc_ipad_${IB}"
+    IPAD_DEV_ARG="${DEVICE_MODEL_RESOLVED:-${DEVICE_MODEL:-}}"
+    if [ -n "$IPAD_DEV_ARG" ]; then
+        "$IPSW" extract --dyld --dyld-arch arm64e --device "$IPAD_DEV_ARG" "$IPAD_IPSW" -o "$SCRATCH_DIR/dsc_ipad_${IB}" \
+            || "$IPSW" extract --dyld --dyld-arch arm64e "$IPAD_IPSW" -o "$SCRATCH_DIR/dsc_ipad_${IB}"
+    else
+        "$IPSW" extract --dyld --dyld-arch arm64e "$IPAD_IPSW" -o "$SCRATCH_DIR/dsc_ipad_${IB}"
+    fi
+    IPAD_DSC="$(find "$SCRATCH_DIR/dsc_ipad_${IB}" -maxdepth 2 -type f -name 'dyld_shared_cache_arm64e' 2>/dev/null | head -n 1 || true)"
 fi
+[ -f "${IPAD_DSC:-}" ] || { echo "Error: Failed to locate extracted iPadOS arm64e dyld_shared_cache under $SCRATCH_DIR/dsc_ipad_${IB}" >&2; exit 1; }
 
 # dyld_info of older Command Line Tools cannot read these binaries ("imports_count exceeds max of 0")
 has_export() {
@@ -718,9 +746,9 @@ if [ -d "$AVD_DST/Contents/MacOS" ]; then
                       --export-symbol _AppleAVDWrapperH264DecoderCreateInstance \
                       --export-symbol _AppleAVDWrapperLghrnDecoderCreateInstance \
                       --export-symbol _AppleAVDWrapperFghrnDecoderCreateInstance
-    # CodeResources is hard linked with thousands of other bundles in macOS (kept
-    # by rsync -H), and codesign writes it in place. Give this bundle its own file.
-    rm -f "$AVD_DST/Contents/_CodeSignature/CodeResources"
+    # CodeResources is hardlinked across 6,400+ stock macOS bundles (preserved by rsync -aH),
+    # and `codesign` writes it in place. Unlink it first so AppleVideoDecoder.bundle gets its own inode.
+    rm -rf "$AVD_DST/Contents/_CodeSignature"
     /usr/bin/codesign -f -s - --timestamp=none "$AVD_DST" >/dev/null 2>&1
     cp "$AVD_DST/Contents/MacOS/AppleVideoDecoder" "$RETAG_CACHE/AppleVideoDecoder"
     cp "$AVD_DST/Contents/MacOS/AppleVideoDecoder" "$TRANSPLANTED_DIR/AppleVideoDecoder"
@@ -1447,6 +1475,36 @@ cat > "$BTM_LA_DIR/com.macosonipad.sim-apsd-guard.plist" <<SIM_APSD_PLIST
 SIM_APSD_PLIST
 chmod 644 "$BTM_LA_DIR/com.macosonipad.sim-apsd-guard.plist"
 maybe_chown root:wheel "$BTM_LA_DIR/com.macosonipad.sim-apsd-guard.plist"
+
+# Strip unattended background ML/proactive LaunchEvents (com.apple.bg.system.task,
+# com.apple.xpc.activity, and passive notifyd/distnoted triggers) from background
+# intelligence agents while keeping all on-demand MachServices intact.
+# On A12Z (H11 ANE), macOS 27's H13+ E5RT/MIL models fall back from ANECompiler to
+# CPU/MPSGraph compilation, causing hourly 12-min / 1-2 GB RAM spikes in mediaanalysisd
+# and recurring 20-30s E-core bursts in duetexpertd (everydayshortcuts, apppredictionupdate,
+# and 450s app-launch prediction refreshes).
+"$PYTHON" - "$TARGET" <<'PY'
+import os, plistlib, sys
+target = sys.argv[1]
+for rel in (
+    "System/Library/LaunchAgents/com.apple.mediaanalysisd.plist",
+    "System/Library/LaunchAgents/com.apple.duetexpertd.plist",
+    "System/Library/LaunchAgents/com.apple.knowledgeconstructiond.plist",
+    "System/Library/LaunchAgents/com.apple.photoanalysisd.plist",
+):
+    p = os.path.join(target, rel)
+    if not os.path.isfile(p):
+        continue
+    with open(p, "rb") as f:
+        d = plistlib.load(f)
+    if "LaunchEvents" in d:
+        del d["LaunchEvents"]
+        tmp = p + ".macosonipad.tmp"
+        with open(tmp, "wb") as f:
+            plistlib.dump(d, f, fmt=plistlib.FMT_BINARY)
+        os.chmod(tmp, 0o644)
+        os.replace(tmp, p)
+PY
 
 mkdir -p "$TARGET/private/var/db/com.apple.xpc.launchd"
 cat > "$TARGET/private/var/db/com.apple.xpc.launchd/disabled.plist" <<'PLIST'

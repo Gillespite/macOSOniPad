@@ -153,38 +153,129 @@ static inline uint64_t sha512_small_s1(uint64_t x) {
     return ror64(x, 19u) ^ ror64(x, 61u) ^ (x >> 6u);
 }
 
-/* STLUR / LDAPUR{B,H,,SB,SH,SW}: returns 1 if done */
-static int emulate_lrcpc2_atomic(char *st, uint32_t w) {
-    uint32_t size = w >> 30, opc = (w >> 22) & 3u;
-    uint32_t bits = 8u << size, rn = (w >> 5) & 31u, rt = w & 31u;
-    int64_t imm9 = (int64_t)((uint64_t)w << 43) >> 55;
-    if ((size == 3u && opc >= 2u) || (size == 2u && opc == 3u)) return 0;
-    uint64_t *x = (uint64_t *)(st + 0x08u);
-    uint64_t addr = (rn == 31u ? *(uint64_t *)(st + 0x100u) : x[rn]) + (uint64_t)imm9;
-    if ((addr & ((1u << size) - 1u)) != 0u) return 0;
+static uint32_t f16_to_f32_exact(uint16_t h) {
+    uint32_t s = (uint32_t)(h >> 15) << 31;
+    uint32_t e = (h >> 10) & 0x1Fu;
+    uint32_t m = h & 0x3FFu;
+    if (e == 0u) {
+        if (m == 0u) return s;
+        int exp = -14;
+        while ((m & 0x400u) == 0u) { m <<= 1; exp--; }
+        return s | ((uint32_t)(exp + 127) << 23) | ((m & 0x3FFu) << 13);
+    }
+    if (e == 0x1Fu) return s | 0x7F800000u | (m << 13);
+    return s | ((e + 112u) << 23) | (m << 13);
+}
 
-    if (opc == 0u) {
-        uint64_t v = rt == 31u ? 0ULL : x[rt];
-        int rc = -1;
-        __asm__ volatile("dmb ish\n" ::: "memory");
-        if (size == 3u) rc = copyout_atomic64(v, addr);
-        else if (size == 2u) rc = copyout_atomic32((uint32_t)v, addr);
-        __asm__ volatile("dmb ish\n" ::: "memory");
-        return rc == 0;
+static inline int f32_is_nan(uint32_t x)  { return (x & 0x7FFFFFFFu) > 0x7F800000u; }
+static inline int f32_is_snan(uint32_t x) { return f32_is_nan(x) && ((x & 0x00400000u) == 0u); }
+static inline int f32_is_inf(uint32_t x)  { return (x & 0x7FFFFFFFu) == 0x7F800000u; }
+static inline int f32_is_zero(uint32_t x) { return (x & 0x7FFFFFFFu) == 0u; }
+static inline uint32_t f32_ret_nan(uint32_t x, int dn) { return dn ? 0x7FC00000u : (x | 0x00400000u); }
+
+static uint32_t fhm_fma_lane(uint32_t c, uint16_t ha, uint16_t hb, int is_sub, uint32_t fpcr) {
+    int dn   = (int)((fpcr >> 25) & 1u);
+    int fz   = (int)((fpcr >> 24) & 1u);
+    int fz16 = (int)((fpcr >> 19) & 1u);
+    uint32_t rm = (fpcr >> 22) & 3u;
+    if (fz16) {
+        if ((ha & 0x7C00u) == 0u) ha &= 0x8000u;
+        if ((hb & 0x7C00u) == 0u) hb &= 0x8000u;
     }
-    uint64_t v = 0;
-    if (size == 3u) {
-        if (copyin_atomic64(addr, &v) != 0) return 0;
+    uint32_t a = f16_to_f32_exact(ha);
+    uint32_t b = f16_to_f32_exact(hb);
+    if (is_sub) a ^= 0x80000000u;
+    if (fz && ((c & 0x7F800000u) == 0u)) c &= 0x80000000u;
+    if (f32_is_snan(c)) return f32_ret_nan(c, dn);
+    if (f32_is_snan(a)) return f32_ret_nan(a, dn);
+    if (f32_is_snan(b)) return f32_ret_nan(b, dn);
+    int a_inf = f32_is_inf(a), b_inf = f32_is_inf(b), c_inf = f32_is_inf(c);
+    int a_zero = f32_is_zero(a), b_zero = f32_is_zero(b), c_zero = f32_is_zero(c);
+    if ((a_inf && b_zero) || (b_inf && a_zero)) return 0x7FC00000u;
+    if (f32_is_nan(c)) return f32_ret_nan(c, dn);
+    if (f32_is_nan(a)) return f32_ret_nan(a, dn);
+    if (f32_is_nan(b)) return f32_ret_nan(b, dn);
+    uint32_t prod_sign = (a ^ b) & 0x80000000u, c_sign = c & 0x80000000u;
+    if (a_inf || b_inf) {
+        if (c_inf && (c_sign != prod_sign)) return 0x7FC00000u;
+        return prod_sign | 0x7F800000u;
+    }
+    if (c_inf) return c;
+    if (a_zero || b_zero) {
+        if (c_zero) return (c_sign == prod_sign) ? c_sign : ((rm == 2u) ? 0x80000000u : 0x00000000u);
+        return c;
+    }
+    int ea = (int)((a >> 23) & 0xFFu) - 127, eb = (int)((b >> 23) & 0xFFu) - 127;
+    uint32_t ma = (1u << 10) | ((a >> 13) & 0x3FFu), mb = (1u << 10) | ((b >> 13) & 0x3FFu);
+    uint32_t mp = ma * mb;
+    int ep = ea + eb;
+    if (mp >= (1u << 21)) { ep += 1; mp <<= 2; } else { mp <<= 3; }
+    if (c_zero) return prod_sign | ((uint32_t)(ep + 127) << 23) | (mp & 0x7FFFFFu);
+    int ec; uint32_t mc, c_raw_exp = (c >> 23) & 0xFFu;
+    if (c_raw_exp == 0u) {
+        mc = c & 0x7FFFFFu; ec = -126;
+        while ((mc & 0x800000u) == 0u) { mc <<= 1; ec--; }
     } else {
-        uint32_t word = 0;
-        if (copyin_atomic32(addr & ~3ULL, &word) != 0) return 0;
-        v = (uint64_t)word >> ((addr & 3u) * 8u) << (64u - bits);
-        v = opc == 1u ? v >> (64u - bits) : (uint64_t)((int64_t)v >> (64u - bits));
-        if (opc == 3u) v = (uint32_t)v;
+        ec = (int)c_raw_exp - 127; mc = 0x800000u | (c & 0x7FFFFFu);
     }
-    __asm__ volatile("dmb ish\n" ::: "memory");
-    if (rt != 31u) x[rt] = v;
-    return 1;
+    uint32_t big_sign, sml_sign; int big_exp, sml_exp; uint64_t big_sig, sml_sig;
+    if (ec > ep || (ec == ep && mc >= mp)) {
+        big_sign = c_sign; big_exp = ec; big_sig = (uint64_t)mc;
+        sml_sign = prod_sign; sml_exp = ep; sml_sig = (uint64_t)mp;
+    } else {
+        big_sign = prod_sign; big_exp = ep; big_sig = (uint64_t)mp;
+        sml_sign = c_sign; sml_exp = ec; sml_sig = (uint64_t)mc;
+    }
+    int diff = big_exp - sml_exp;
+    big_sig <<= 32;
+    if (diff == 0) sml_sig <<= 32;
+    else if (diff < 32) sml_sig <<= (32 - diff);
+    else if (diff < 64) {
+        uint32_t rsh = (uint32_t)(diff - 32);
+        uint64_t sticky = (sml_sig & ((1ULL << rsh) - 1ULL)) ? 1ULL : 0ULL;
+        sml_sig = (sml_sig >> rsh) | sticky;
+    } else sml_sig = 1ULL;
+    uint64_t res_sig; uint32_t res_sign = big_sign; int res_exp = big_exp;
+    if (big_sign == sml_sign) {
+        res_sig = big_sig + sml_sig;
+        if (res_sig >= (1ULL << 56)) { res_sig = (res_sig >> 1) | (res_sig & 1ULL); res_exp++; }
+    } else {
+        if (big_sig == sml_sig) return (rm == 2u) ? 0x80000000u : 0x00000000u;
+        res_sig = big_sig - sml_sig;
+        while (res_sig < (1ULL << 55)) { res_sig <<= 1; res_exp--; }
+    }
+    if (res_exp < -126) {
+        if (fz) return res_sign;
+        int sh = -126 - res_exp;
+        if (sh >= 57) res_sig = 1ULL;
+        else {
+            uint64_t sticky = (res_sig & ((1ULL << sh) - 1ULL)) ? 1ULL : 0ULL;
+            res_sig = (res_sig >> sh) | sticky;
+        }
+        res_exp = -126;
+    }
+    uint32_t sig24 = (uint32_t)(res_sig >> 32), rem32 = (uint32_t)(res_sig & 0xFFFFFFFFULL);
+    int inc = 0;
+    if (rem32 != 0u) {
+        if (rm == 0u) inc = (rem32 > 0x80000000u) || (rem32 == 0x80000000u && (sig24 & 1u));
+        else if (rm == 1u) inc = (res_sign == 0u);
+        else if (rm == 2u) inc = (res_sign != 0u);
+    }
+    if (inc) {
+        sig24++;
+        if (sig24 == 0x01000000u) { sig24 >>= 1; res_exp++; }
+    }
+    if ((sig24 & 0x00800000u) == 0u) return fz ? res_sign : (res_sign | (sig24 & 0x7FFFFFu));
+    if (res_exp > 127) {
+        int to_inf = (rm == 0u) || (rm == 1u && res_sign == 0u) || (rm == 2u && res_sign != 0u);
+        return res_sign | (to_inf ? 0x7F800000u : 0x7F7FFFFFu);
+    }
+    return res_sign | ((uint32_t)(res_exp + 127) << 23) | (sig24 & 0x7FFFFFu);
+}
+
+static inline uint16_t vec_f16_lane(uint64_t lo, uint64_t hi, int idx) {
+    uint64_t v = (idx < 4) ? lo : hi;
+    return (uint16_t)(v >> ((idx & 3) * 16));
 }
 
 /* JavaScriptCore asks "is this double an integer?" for every Math.floor() & co. with
@@ -232,10 +323,79 @@ int emulate_arm64_ext_el0(void *state_ptr) {
     volatile uint64_t *dst = (volatile uint64_t *)(st + 0x140u + (uint64_t)rd * 16u);
     const volatile uint64_t *srcn = (const volatile uint64_t *)(st + 0x140u + (uint64_t)rn * 16u);
 
-    /* 0. FEAT_LRCPC2 */
-    if ((w & 0x3F200C00u) == 0x19000000u) {
-        if (emulate_lrcpc2_atomic(st, w)) goto advance_pc;
-        return 0;
+    /* 0. FEAT_SHA3 (batched EOR3/BCAX) & FEAT_FHM (FMLAL/FMLSL) */
+    if (((w & 0xFFE08000u) == 0xCE000000u) || ((w & 0xFFE08000u) == 0xCE200000u)) {
+        uint32_t sha_insns[64];
+        uint32_t max_in = (uint32_t)((0x4000u - (uint32_t)(pc & 0x3FFFu)) >> 2);
+        if (max_in > 64u) max_in = 64u;
+        uint32_t fetched = 1u;
+        sha_insns[0] = w;
+        if (max_in > 1u && copyin(pc, sha_insns, (uint64_t)max_in * 4u) == 0) fetched = max_in;
+        uint64_t *xregs = (uint64_t *)(st + 0x08u);
+        for (uint32_t i = 0u; i < fetched; i++) {
+            uint32_t cw = sha_insns[i];
+            if (((cw & 0xFFE08000u) == 0xCE000000u) || ((cw & 0xFFE08000u) == 0xCE200000u)) {
+                int is_eor3 = ((cw & 0xFFE08000u) == 0xCE000000u);
+                uint64_t *vd = (uint64_t *)(st + 0x140u + (uint64_t)(cw & 31u) * 16u);
+                const uint64_t *vn = (const uint64_t *)(st + 0x140u + (uint64_t)((cw >> 5) & 31u) * 16u);
+                const uint64_t *vm = (const uint64_t *)(st + 0x140u + (uint64_t)((cw >> 16) & 31u) * 16u);
+                const uint64_t *va = (const uint64_t *)(st + 0x140u + (uint64_t)((cw >> 10) & 31u) * 16u);
+                if (is_eor3) { vd[0] = vn[0] ^ vm[0] ^ va[0]; vd[1] = vn[1] ^ vm[1] ^ va[1]; }
+                else         { vd[0] = vn[0] ^ (vm[0] & ~va[0]); vd[1] = vn[1] ^ (vm[1] & ~va[1]); }
+                pc += 4u;
+                continue;
+            }
+            if (((cw & 0xFFE0FC00u) == 0x6E201C00u) || ((cw & 0xFFE0FC00u) == 0x4EA01C00u) || ((cw & 0xFFE0FC00u) == 0x4E201C00u)) {
+                uint64_t *vd = (uint64_t *)(st + 0x140u + (uint64_t)(cw & 31u) * 16u);
+                const uint64_t *vn = (const uint64_t *)(st + 0x140u + (uint64_t)((cw >> 5) & 31u) * 16u);
+                const uint64_t *vm = (const uint64_t *)(st + 0x140u + (uint64_t)((cw >> 16) & 31u) * 16u);
+                if ((cw & 0xFFE0FC00u) == 0x6E201C00u)      { vd[0] = vn[0] ^ vm[0]; vd[1] = vn[1] ^ vm[1]; }
+                else if ((cw & 0xFFE0FC00u) == 0x4EA01C00u) { vd[0] = vn[0] | vm[0]; vd[1] = vn[1] | vm[1]; }
+                else                                        { vd[0] = vn[0] & vm[0]; vd[1] = vn[1] & vm[1]; }
+                pc += 4u;
+                continue;
+            }
+            if ((cw & 0xFFC00000u) == 0x3DC00000u) {
+                uint32_t rt = cw & 31u, lrn = (cw >> 5) & 31u, uimm = (cw >> 10) & 0xFFFu;
+                uint64_t base = (lrn == 31u) ? *(const uint64_t *)(st + 0x100u) : xregs[lrn];
+                uint64_t tmp[2];
+                if (copyin(base + (uint64_t)uimm * 16u, tmp, 16u) != 0) break;
+                uint64_t *q1 = (uint64_t *)(st + 0x140u + (uint64_t)rt * 16u);
+                q1[0] = tmp[0]; q1[1] = tmp[1];
+                pc += 4u;
+                continue;
+            }
+            break;
+        }
+        *(uint64_t *)(st + 0x108u) = pc;
+        ml_sign_thread_state(st, pc, (uint64_t)cpsr, *(const uint64_t *)(st + 0xF8u),
+                             *(const uint64_t *)(st + 0x88u), *(const uint64_t *)(st + 0x90u));
+        return 1;
+    }
+    {
+        int is_fhm_vec  = ((w & 0x9F60DC00u) == 0x0E20CC00u) && ((((w >> 29) ^ (w >> 13)) & 1u) == 1u);
+        int is_fhm_elem = ((w & 0x9FC03400u) == 0x0F800000u) && ((((w >> 29) ^ (w >> 15)) & 1u) == 0u);
+        if (is_fhm_vec || is_fhm_elem) {
+            uint32_t rm_reg = is_fhm_vec ? ((w >> 16) & 31u) : ((w >> 16) & 15u);
+            uint32_t fpcr_v = *(const volatile uint32_t *)(st + 0x344u);
+            const volatile uint64_t *srcm = (const volatile uint64_t *)(st + 0x140u + (uint64_t)rm_reg * 16u);
+            uint64_t d0 = dst[0], d1 = dst[1], n0 = srcn[0], n1 = srcn[1], m0 = srcm[0], m1 = srcm[1];
+            int q = (int)((w >> 30) & 1u), is_part2 = (int)((w >> 29) & 1u);
+            int is_sub = is_fhm_vec ? (int)((w >> 23) & 1u) : (int)((w >> 14) & 1u);
+            int lanes = q ? 4 : 2, base = is_part2 ? lanes : 0;
+            int eidx = (int)((((w >> 11) & 1u) << 2) | (((w >> 21) & 1u) << 1) | ((w >> 20) & 1u));
+            uint64_t out0 = 0ULL, out1 = 0ULL;
+            for (int i = 0; i < lanes; i++) {
+                uint32_t c_lane = (uint32_t)((i < 2 ? d0 : d1) >> ((i & 1) * 32));
+                uint16_t ha = vec_f16_lane(n0, n1, base + i);
+                uint16_t hb = vec_f16_lane(m0, m1, is_fhm_vec ? (base + i) : eidx);
+                uint32_t r = fhm_fma_lane(c_lane, ha, hb, is_sub, fpcr_v);
+                if (i < 2) out0 |= ((uint64_t)r << ((i & 1) * 32));
+                else       out1 |= ((uint64_t)r << ((i & 1) * 32));
+            }
+            dst[0] = out0; dst[1] = out1;
+            goto advance_pc;
+        }
     }
 
     if (frint_to_scvtf(pc, w)) return 1;
