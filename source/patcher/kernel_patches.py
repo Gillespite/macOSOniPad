@@ -12069,6 +12069,36 @@ def patch_bsd_work_interval_allow(fk: FilesetKernel, sc_map: dict[int, int]) -> 
     )
 
 
+def patch_timer_tiers(fk: FilesetKernel) -> None:
+    """Let the timers of the two lowest latency tiers fire on time, as on macOS.
+
+    iPadOS allows a delay of 10 s, so that the apps in the background do not wake the CPU. macOS allows 1 ms.
+    """
+    ms = 1000000
+    # Per tier: shift, longest delay in ns, rate limit
+    data = struct.pack(
+        "<6i6Q6I", 3, 2, 1, -2, -15, -15, ms, 5 * ms, 20 * ms, 75 * ms, 10000 * ms, 10000 * ms, 0, 0, 0, 0, 1, 1
+    )
+    hits = []
+    for name in ("__DATA", "__DATA_CONST"):
+        seg = fk.entries["com.apple.kernel"].segments.get(name)
+        if seg is None:
+            continue
+        pos = fk.buf.find(data, seg.fileoff, seg.fileoff + seg.filesize)
+        while pos != -1:
+            hits.append(fk.off_to_va(pos))
+            pos = fk.buf.find(data, pos + 1, seg.fileoff + seg.filesize)
+    if len(hits) != 1:
+        raise LookupError(f"Expected 1 table of the latency tiers, found {len(hits)}")
+    fk.patch_bytes(
+        "mach.timer_latency_tiers",
+        hits[0],
+        struct.pack("<6i6Q6I", 3, 2, 1, -2, 3, 3, ms, 5 * ms, 20 * ms, 75 * ms, ms, ms, 0, 0, 0, 0, 0, 0),
+        expected=data,
+        note="Latency tiers 4 and 5 of macOS (1 ms instead of 10 s)",
+    )
+
+
 def _find_current_proc_helpers(fk: FilesetKernel) -> dict[str, int]:
     """Locate get_threadtask and get_bsdtask_info from gethostuuid's entitlement preamble."""
     hw_va = fk.find_cstring(b"hw.uuid\x00", "com.apple.kernel")
@@ -14345,6 +14375,7 @@ def _apply_all_kernel_patches_inner(
     patch_bsd_arm64e_preview_abi(fk)
     patch_bsd_iopolicy_darwin_bg(fk, sc_map)
     patch_bsd_work_interval_allow(fk, sc_map)
+    patch_timer_tiers(fk)
     patch_task_role_allow(fk)
     patch_gethostuuid_open(fk)
     patch_disable_child_panic_on_crash(fk)
