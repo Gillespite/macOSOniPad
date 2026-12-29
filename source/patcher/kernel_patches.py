@@ -8918,6 +8918,34 @@ def patch_lifs_no_vfs_setowner(fk: FilesetKernel) -> None:
     )
 
 
+def patch_lifs_xattr_flag(fk: FilesetKernel) -> None:
+    """Keep the "._" files of exFAT and FAT volumes together with their files, as on macOS.
+
+    These volumes cannot store extended attributes (tags, icons, resource forks), so the kernel puts them into a file
+    "._name" and has to rename and delete it too. It does that only for file systems without VFS_TBLNATIVEXATTR. The
+    lifs driver of iPadOS sets this flag unless vfs.generic.lifs.force_vfs_xattr_emulation is 1, and reads that when it
+    is loaded, long before apfs_boot_util switches it on. The driver of macOS never sets the flag.
+    """
+    seg = fk.entries["com.apple.filesystems.lifs"].segments["__TEXT_EXEC"]
+    old = (
+        0x7100011F,  # cmp  w8, #0
+        0x528C8528,  # mov  w8, #0x6429
+        0x528C8D29,  # mov  w9, #0x6469           | VFS_TBLNATIVEXATTR
+        0x1A880128,  # csel w8, w9, w8, eq
+    )
+    data = struct.pack("<4I", *old)
+    pos = fk.buf.find(data, seg.fileoff, seg.fileoff + seg.filesize)
+    if pos == -1 or fk.buf.find(data, pos + 4, seg.fileoff + seg.filesize) != -1:
+        raise LookupError("Expected 1 choice of the flags of lifs")
+    fk.patch_u32(
+        "lifs.no_native_xattr",
+        fk.off_to_va(pos) + 8,
+        0x528C8529,  # mov w9, #0x6429
+        expected_insn=old[2],
+        note="exFAT and FAT have no extended attributes of their own: rename and delete the ._ files",
+    )
+
+
 def patch_bsd_allow_chroot(fk: FilesetKernel, sc_map: dict[int, int]) -> None:
     """Bypass the iOS/iPadOS-only com.apple.private.vfs.chroot entitlement gate in sys_chroot.
 
@@ -14297,6 +14325,7 @@ def _apply_all_kernel_patches_inner(
     if os.environ.get("MACOSONIPAD_NO_HDCP_WAIT", "1") == "1":
         patch_hdcp_and_hpm_no_deadlock(fk)
     patch_lifs_no_vfs_setowner(fk)
+    patch_lifs_xattr_flag(fk)
     patch_fsevent_unmount_no_wait(fk)
     kextport_env = os.environ.get("MACOSONIPAD_KEXTPORT", "").strip()
     kp_names: list[str] = []
