@@ -7540,6 +7540,40 @@ def patch_iokit_disable_dext_crash_panic(fk: FilesetKernel) -> None:
     raise LookupError(f"Could not find `tbnz w8, #0, panic` branch to IOUserServer panic block near {xr:#x}")
 
 
+def patch_dext_virtual_devices(fk: FilesetKernel) -> None:
+    """Let drivers of other developers run without hardware, as on macOS.
+
+    IOService::startCandidate() of iPadOS ends every third-party DriverKit driver that belongs to IOResources or
+    IOUserResources: virtual keyboards and mice, virtual sound and network devices.
+    """
+    kernel = "com.apple.kernel"
+    refusal_va = fk.find_cstring(b"Third party driver may only match real hardware\x00", kernel)
+    refs = fk.find_adrp_add_xrefs(refusal_va, kernel)
+    if len(refs) != 1:
+        raise LookupError(f"Expected 1 refusal of virtual drivers, found {len(refs)}")
+
+    def target(va: int) -> int | None:
+        w = fk.read_u32(va)
+        if w & 0xFF00001F != 0x54000000:  # b.eq
+            return None
+        disp = (w >> 5) & 0x7FFFF
+        return va + 4 * (disp - (1 << 19) if disp & (1 << 18) else disp)
+
+    hits = [
+        (va, t) for va in range(refs[0] - 0x200, refs[0], 4) if (t := target(va)) and refs[0] - 0x40 <= t <= refs[0]
+    ]
+    if len(hits) != 2 or hits[0][1] != hits[1][1]:
+        raise LookupError(f"Expected 2 branches to the refusal of virtual drivers, found {len(hits)}")
+    for name, (va, _) in zip(("resources", "user_resources"), hits):
+        fk.patch_u32(
+            f"iokit.dext_virtual_{name}",
+            va,
+            NOP,
+            expected_insn=fk.read_u32(va),
+            note="Third-party drivers may match IOResources and IOUserResources",
+        )
+
+
 def patch_aks_lock_state_unlocked(fk: FilesetKernel) -> None:
     """Return keybag_state_been_unlocked (0x4) from AKS selector 7 on AP-only (no-SEP) boots.
 
@@ -14386,6 +14420,7 @@ def _apply_all_kernel_patches_inner(
     patch_iosurface_global_lookup(fk)
     patch_iogpu_protected_content(fk)
     patch_iokit_disable_dext_crash_panic(fk)
+    patch_dext_virtual_devices(fk)
     patch_multitouch_hid_plugin(fk)
     if os.environ.get("MACOSONIPAD_ENABLE_STYLUS", "1") == "1":
         patch_stylus_hid_plugin(fk)
