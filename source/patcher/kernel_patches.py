@@ -8824,6 +8824,31 @@ def patch_hdcp_and_hpm_no_deadlock(fk: FilesetKernel) -> None:
         )
 
 
+def patch_fsevent_unmount_no_wait(fk: FilesetKernel) -> None:
+    """Unmount a volume at once, as the macOS kernel does.
+
+    Before every unmount the iPadOS kernel tells the listeners of /dev/fsevents to let go of the volume and waits until
+    all of them have answered, up to 10 s (fsevent_unmount). The fseventsd of macOS listens to everything, but has no
+    answer to this event, so every eject took 10 s.
+    """
+    kernel = "com.apple.kernel"
+    waits = fk.find_adrp_add_xrefs(fk.find_cstring(b"fsevent_unmount_pending\x00", kernel), kernel)
+    if not waits:
+        raise LookupError("fsevent_unmount does not wait for an answer")
+    start = min(waits)
+    while fk.read_u32(start) != 0xD503237F:  # pacibsp
+        start -= 4
+        if min(waits) - start > 0x800:
+            raise LookupError("Could not find the start of fsevent_unmount")
+    fk.patch_u32(
+        "xnu.fsevent_unmount_no_wait",
+        start,
+        0xD65F03C0,  # ret
+        expected_insn=0xD503237F,
+        note="Do not ask fseventsd before an unmount, it never answers",
+    )
+
+
 def patch_lifs_no_vfs_setowner(fk: FilesetKernel) -> None:
     """NOP iPadOS-only vfs_setowner(mp, lmp->uid, lmp->gid) in lifs_mount.
 
@@ -14272,6 +14297,7 @@ def _apply_all_kernel_patches_inner(
     if os.environ.get("MACOSONIPAD_NO_HDCP_WAIT", "1") == "1":
         patch_hdcp_and_hpm_no_deadlock(fk)
     patch_lifs_no_vfs_setowner(fk)
+    patch_fsevent_unmount_no_wait(fk)
     kextport_env = os.environ.get("MACOSONIPAD_KEXTPORT", "").strip()
     kp_names: list[str] = []
     if kextport_env and kextport_env != "0":
