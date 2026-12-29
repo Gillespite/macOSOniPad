@@ -87,7 +87,7 @@ auto_recover_config() {
                 exec "$parent_dir/source/run.sh" "$@"
             fi
         fi
-        warn "Consider running from '$parent_dir' instead so you don't duplicate ~65 GB of IPSWs/scratch data."
+        warn "Consider running from '$parent_dir' instead so you don't duplicate ~90 GB of IPSWs/scratch data."
     fi
 
     # Auto-recover from an invalid relative SCRATCH_DIR (e.g. accidental "n" reply saved to config.env)
@@ -1858,19 +1858,22 @@ wizard_configure_env() {
         fi
     fi
 
-    # Scratch disk selection (~65 GB needed for IPSWs, extracted firmware, and staged rootfs tar)
-    local avail_gb
+    # Scratch disk selection: ~90 GB for IPSWs and extracted files, plus ~70 GB while the archives are built
+    local avail_gb need_gb used_gb
     mkdir -p "$SCRATCH_DIR"
+    used_gb="$({ du -sg "$SCRATCH_DIR" 2>/dev/null || true; } | awk '{print $1}')"
+    need_gb=$((${used_gb:-0} < 84 ? 150 - ${used_gb:-0} : 66))
+    [ -s "$SCRATCH_DIR/${RELEASE_PROFILE}-${MAC_BUILD}-ipad.system.tar" ] && need_gb=10
     avail_gb="$(df -g "$SCRATCH_DIR" | awk 'NR==2 {print $4}')"
-    printf 'Scratch directory (stores downloaded IPSWs, firmware, and staged rootfs — needs ~65 GB):\n'
+    printf 'Scratch directory (stores downloaded IPSWs, firmware, and staged rootfs — about 160 GB for a new setup):\n'
     printf '  Current: %s (%s GB free)\n' "$SCRATCH_DIR" "${avail_gb:-?}"
 
     local scratch_change_default="N"
     if [[ "$SCRATCH_DIR" != /* ]]; then
         warn "Current SCRATCH_DIR ('$SCRATCH_DIR') is a relative path — recommend switching to an absolute path (e.g. $REPO/scratch)."
         scratch_change_default="Y"
-    elif [ "${avail_gb:-0}" -lt 65 ]; then
-        warn "Current scratch volume has ${avail_gb:-?} GB free (~65 GB recommended for IPSWs, firmware, and staged rootfs)."
+    elif [ "${avail_gb:-0}" -lt "$need_gb" ]; then
+        warn "Current scratch volume has ${avail_gb:-?} GB free, about $need_gb GB are still needed."
         scratch_change_default="Y"
     fi
 
@@ -2050,7 +2053,7 @@ cmd_wizard_full() {
     printf '  - 1x USB-C to USB-C 3.0+ (5 Gbps+) data cable for Mac DFU port <-> iPad\n'
     printf '    (not the USB 2.0 charging cable included in the box — VDM DFU & serial require USB 3.0+ pins)\n'
     printf '  - 1x short USB-C to USB-A data cable (for RP2350 USB-A port <-> iPad)\n'
-    printf '  - Apple silicon Mac with ~65 GB free space (only needed for initial setup)\n'
+    printf '  - Apple silicon Mac with ~160 GB free space (~125 GB without Rosetta 2, only needed for initial setup)\n'
     pause_enter "Press Return to begin..."
 
     wizard_configure_env
