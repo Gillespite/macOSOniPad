@@ -4,15 +4,15 @@
 # Subcommands (invoke via ./start.sh <subcommand> from repo root):
 #   ./start.sh [wizard]                       Interactive one-click end-to-end guided setup, install & USB-stick wizard
 #   ./start.sh setup                          Fresh-Mac bootstrap: Homebrew deps, venv, macvdmtool, KDK, RP2350 UF2, IPSWs, staging
-#   ./start.sh flash-rp2350                   Flash Waveshare RP2350-USB-A passthrough firmware (for Mac-tethered / ramdisk boot)
+#   ./start.sh flash-rp2350 [--board B]       Flash RP2350 passthrough firmware (default: waveshare_rp2350_usb_a)
 #   ./start.sh fetch-ticket                   Guided per-device Apple TSS APTicket fetch (no extra IPSW download)
 #   ./start.sh dfu-menu                       Build, pre-auth (scoped sudoers), install & launch one-click iPadDFU.app menu extra
 #   ./start.sh detect-board [--save]          Auto-detect connected iPad board (j417/j418/j420/j421/etc.) passively
 #   ./start.sh rebuild                        Rebuild & strictly verify ramdisk + macOS bootsets (incl. NVMe fsboot & iBSS-stick)
-#   ./start.sh stick                          Guided standalone RP2350 USB-stick setup (stage NVMe + build + flash + DFU guide)
+#   ./start.sh stick [bootset] [--board B]    Guided standalone RP2350 USB-stick setup (stage NVMe + build + flash + DFU guide)
 #   ./start.sh stage-stick [bootset]          Stage NVMe fsboot files onto iPad /System/Volumes/Preboot (auto: ramdisk/UART/SSH)
-#   ./start.sh build-stick [bootset]          Build standalone RP2350 USB-stick macOS boot .uf2
-#   ./start.sh flash-stick [--fallback]       Flash standalone RP2350 USB-stick .uf2 (boots macOS without a Mac)
+#   ./start.sh build-stick [bootset] [--board B]  Build standalone RP2350 USB-stick macOS boot .uf2
+#   ./start.sh flash-stick [--fallback] [--board B] Flash standalone RP2350 USB-stick .uf2 (boots macOS without a Mac)
 #   ./start.sh dfu-help                       Show button-DFU & experimental standalone USB-stick boot instructions
 #   ./start.sh boot [bootset]                 Fast NVMe fsboot from pwned DFU over Mac USB + SBU UART (primary dev boot)
 #   ./start.sh dfu                            Enter clean VDM DFU on Mac DFU port (NO USB probing!)
@@ -36,6 +36,19 @@ set -euo pipefail
 export PATH="/opt/homebrew/bin:/usr/local/bin:$PATH"
 
 REPO="$(cd "$(dirname "$0")" && pwd)"
+# shellcheck disable=SC1091
+source "$REPO/scripts/rp2350-board.sh"
+
+refresh_rp2350_paths() {
+    RP2350_BOARD="${RP2350_BOARD:-waveshare_rp2350_usb_a}"
+    RP2350_UF2="$REPO/out/rp2350/usbliter8.${RP2350_BOARD}.pt264.vdm.uf2"
+    RP2350_STICK_UF2="$REPO/out/rp2350/usbliter8.${RP2350_BOARD}.stick264.vdm.uf2"
+}
+
+require_rp2350_board() {
+    rp2350_resolve_board "${1:-${RP2350_BOARD:-waveshare_rp2350_usb_a}}"
+    refresh_rp2350_paths
+}
 
 reload_config() {
     if [ "${1:-}" = "--reset-derived" ]; then
@@ -51,6 +64,7 @@ reload_config() {
         # shellcheck disable=SC1091
         source "$REPO/config.env.example"
     fi
+    refresh_rp2350_paths
     MACVDMTOOL="$REPO/out/tools/macvdmtool"
     SEND_IBSS="${SEND_IBSS:-$REPO/tools/send_ibss.py}"
     LOG_DIR="$SCRATCH_DIR/logs"
@@ -101,8 +115,6 @@ auto_recover_config() {
 }
 
 EXPECTED_J417_IBSS_SHA256="c5929850344b8bee222894572223837dad95201c47343168a8844f515467a1f2"
-RP2350_UF2="$REPO/out/rp2350/usbliter8.waveshare_rp2350_usb_a.pt264.vdm.uf2"
-RP2350_STICK_UF2="$REPO/out/rp2350/usbliter8.waveshare_rp2350_usb_a.stick264.vdm.uf2"
 
 # Initial load (bootstrap-safe even on a fresh Mac before Xcode CLT / .venv exists)
 if [ -x "$REPO/.venv/bin/python" ]; then
@@ -113,6 +125,7 @@ elif xcode-select -p >/dev/null 2>&1 && command -v python3 >/dev/null 2>&1; then
     reload_config
 else
     BOARD="${BOARD:-j417}"
+    refresh_rp2350_paths
     RELEASE_PROFILE="${RELEASE_PROFILE:-macos27.3.1}"
     MAC_VERSION="${MAC_VERSION:-27.3.1}"
     IPAD_VERSION="${IPAD_VERSION:-27.3.1}"
@@ -467,9 +480,10 @@ cmd_setup() {
     fi
 
     # 5. Build RP2350 passthrough UF2 if missing
+    require_rp2350_board
     if [ ! -s "$RP2350_UF2" ]; then
-        info "Building RP2350 usbliter8-t8027 passthrough firmware (.uf2)..."
-        "$REPO/scripts/build-rp2350.sh"
+        info "Building RP2350 ($RP2350_BOARD) usbliter8-t8027 passthrough firmware (.uf2)..."
+        "$REPO/scripts/build-rp2350.sh" --board "$RP2350_BOARD"
     fi
 
     # 5b. Auto-download & expand macOS KDK for ported kexts (BT, Pencil, Keychain/Passwords)
@@ -548,28 +562,55 @@ print_button_dfu_instructions() {
 }
 
 print_stick_boot_instructions() {
+    require_rp2350_board
     banner "Standalone RP2350 USB-Stick Boot Guide (No Mac Required)"
-    printf 'Your Waveshare RP2350-USB-A dongle now boots macOS %s directly from the iPad NVMe.\n\n' "${MAC_VERSION:-27.3.1}"
+    printf 'Your %s dongle now boots macOS %s directly from the iPad NVMe.\n\n' "$RP2350_BOARD_LABEL" "${MAC_VERSION:-27.3.1}"
     printf 'Wiring:\n'
-    printf '  1. Power the RP2350 from any USB-C power source (wall charger, power bank, or Mac).\n'
-    printf '     Wait ~2s for its LED to turn steady amber (armed and waiting for DFU).\n'
-    printf '  2. Connect the iPad to the RP2350 USB-A port using a short USB-A <-> USB-C data cable.\n\n'
+    printf '  1. Power the RP2350 from any USB-C/USB power source (wall charger, power bank, or Mac).\n'
+    if [ "$RP2350_LED_TYPE" = "single" ]; then
+        printf '     Wait ~2s for its LED to breathe (Stick Mode) or slow-blink (Dev Mode).\n'
+    elif [ "$RP2350_LED_TYPE" = "rgb" ]; then
+        printf '     Wait ~2s for its LED to turn steady amber (armed and waiting for DFU).\n'
+    else
+        printf '     Wait ~2s for the board to finish booting and arm.\n'
+    fi
+    if [ "$RP2350_BOARD" = "waveshare_rp2350_usb_a" ]; then
+        printf '  2. Connect the iPad to the RP2350 USB-A port using a short USB-A <-> USB-C data cable.\n\n'
+    elif [ "$RP2350_BOARD" = "waveshare_rp2350_usb_c" ]; then
+        printf '  2. Connect the iPad to the RP2350 PIO USB-C port (configured for host mode).\n\n'
+    else
+        printf '  2. Connect the iPad to your PIO-USB breakout on %s using a short USB data cable.\n\n' "$RP2350_PIO_PINS"
+    fi
     print_button_dfu_instructions
     printf '\nRP2350 LED sequence & dual-mode toggle (persisted in RP2350 flash):\n'
-    printf '  - Steady amber:   Standalone Stick Mode (Experimental) — waiting for DFU (boots macOS from NVMe, no Mac)\n'
-    printf '  - Steady magenta: Dev Passthrough Mode — waiting for DFU (for Mac USB / UART / ramdisk)\n'
-    printf '    -> Press the BOOT button once while idle (steady amber or magenta) to toggle modes;\n'
-    printf '       the selection is saved in flash and persists across unplugs/reboots.\n'
-    printf '       (Hold the RP2350 board upright with the USB-C port at the bottom: BOOT is the\n'
-    printf '        button on the right. Holding BOOT before plugging in enters BOOTSEL flashing mode.)\n'
-    printf '  - Solid blue:     running DFU stage (~1-2s)\n'
-    printf '  - Blinking cyan:  [Stick Mode] uploading iBSS-stick (~12s) + triggering NVMe fsboot\n'
-    printf '  - Solid green:    [Stick Mode] macOS %s booting directly from NVMe\n' "${MAC_VERSION:-27.3.1}"
-    printf '                    [Dev Mode]   pwned DFU ready — move iPad to Mac DFU port\n'
-    printf '                    (Auto-rearms back to amber/magenta within <1s after disconnect.)\n'
-    printf '  - Solid red:      DFU stage missed (auto-rearms in 1.5s — force-restart iPad & retry DFU).\n'
-    printf '                    (If button-DFU consistently turns red on another iPad/cable, flash\n'
-    printf '                     the alternate layout with: ./start.sh flash-stick --fallback)\n\n'
+    if [ "$RP2350_LED_TYPE" = "single" ]; then
+        printf '  - Breathing LED:  Standalone Stick Mode (Experimental) — waiting for DFU (boots macOS from NVMe, no Mac)\n'
+        printf '  - Slow blink:     Dev Passthrough Mode — waiting for DFU (for Mac USB / UART / ramdisk)\n'
+        printf '    -> Press BOOTSEL once while idle to toggle modes (persisted in flash across unplugs/reboots).\n'
+        printf '  - Fast blink:     running DFU stage (~1-2s) / rapid blink = uploading iBSS-stick (~12s)\n'
+        printf '  - Solid ON:       [Stick Mode] macOS %s booting directly from NVMe / [Dev Mode] pwned DFU ready\n' "${MAC_VERSION:-27.3.1}"
+        printf '  - LED OFF:        DFU stage missed (auto-rearms in 1.5s — force-restart iPad & retry DFU).\n'
+    elif [ "$RP2350_LED_TYPE" = "rgb" ]; then
+        printf '  - Steady amber:   Standalone Stick Mode (Experimental) — waiting for DFU (boots macOS from NVMe, no Mac)\n'
+        printf '  - Steady magenta: Dev Passthrough Mode — waiting for DFU (for Mac USB / UART / ramdisk)\n'
+        printf '    -> Press the BOOT button once while idle (steady amber or magenta) to toggle modes;\n'
+        printf '       the selection is saved in flash and persists across unplugs/reboots.\n'
+        if [ "$RP2350_BOARD" = "waveshare_rp2350_usb_a" ] || [ "$RP2350_BOARD" = "waveshare_rp2350_usb_c" ]; then
+            printf '       (Hold the RP2350 board upright with the USB-C port at the bottom: BOOT is the\n'
+            printf '        button on the right. Holding BOOT before plugging in enters BOOTSEL flashing mode.)\n'
+        fi
+        printf '  - Solid blue:     running DFU stage (~1-2s)\n'
+        printf '  - Blinking cyan:  [Stick Mode] uploading iBSS-stick (~12s) + triggering NVMe fsboot\n'
+        printf '  - Solid green:    [Stick Mode] macOS %s booting directly from NVMe\n' "${MAC_VERSION:-27.3.1}"
+        printf '                    [Dev Mode]   pwned DFU ready — move iPad to Mac DFU port\n'
+        printf '                    (Auto-rearms back to amber/magenta within <1s after disconnect.)\n'
+        printf '  - Solid red:      DFU stage missed (auto-rearms in 1.5s — force-restart iPad & retry DFU).\n'
+    else
+        printf '  - Onboard LED is not driven for generic board "%s" — check USB serial logs if needed.\n' "$RP2350_BOARD"
+        printf '  - Tap BOOT/BOOTSEL while idle to toggle Stick Mode <-> Dev Passthrough Mode (persisted in flash).\n'
+    fi
+    printf '                    (If button-DFU consistently fails on another iPad/cable, flash\n'
+    printf '                     the alternate layout with: ./start.sh flash-stick --fallback --board %s)\n\n' "$RP2350_BOARD"
     printf 'Notes:\n'
     printf '  - Stock iPadOS is untouched: a normal reboot (without the RP2350) boots iPadOS.\n'
     printf '  - Updating the macOS kernelcache/DT/TrustCache later only requires updating Preboot\n'
@@ -579,18 +620,32 @@ print_stick_boot_instructions() {
 }
 
 cmd_flash_rp2350() {
-    banner "Flash Waveshare RP2350-USB-A Dongle"
+    while [ $# -gt 0 ]; do
+        case "$1" in
+            --board) RP2350_BOARD="${2:?--board requires a board name}"; shift 2 ;;
+            --board=*)
+                RP2350_BOARD="${1#*=}"
+                [ -n "$RP2350_BOARD" ] || die "--board requires a non-empty board name"
+                shift
+                ;;
+            *) die "Unknown option: $1 (use --board <rp2350_board>)" ;;
+        esac
+    done
+    require_rp2350_board
+    banner "Flash $RP2350_BOARD_LABEL Dongle"
 
     if [ ! -s "$RP2350_UF2" ]; then
-        info "RP2350 firmware (.uf2) not built yet — building it now..."
-        "$REPO/scripts/build-rp2350.sh"
+        info "RP2350 firmware (.uf2) for $RP2350_BOARD not built yet — building it now..."
+        "$REPO/scripts/build-rp2350.sh" --board "$RP2350_BOARD"
     fi
 
     printf 'Firmware ready: %s\n\n' "$RP2350_UF2"
-    printf 'How to put your Waveshare RP2350-USB-A into BOOTSEL flashing mode:\n'
-    printf '  1. Unplug the RP2350 from your Mac (and make sure nothing is plugged into its USB-A port).\n'
-    printf '  2. Press and hold the tiny "BOOT" button on the RP2350 board\n'
-    printf '     (hold the board upright with the USB-C port at the bottom — BOOT is the button on the right).\n'
+    printf 'How to put your %s into BOOTSEL flashing mode:\n' "$RP2350_BOARD_LABEL"
+    printf '  1. Unplug the RP2350 from your Mac (and make sure nothing is plugged into its PIO-USB port).\n'
+    printf '  2. Press and hold the "BOOT" / "BOOTSEL" button on the RP2350 board\n'
+    if [ "$RP2350_BOARD" = "waveshare_rp2350_usb_a" ] || [ "$RP2350_BOARD" = "waveshare_rp2350_usb_c" ]; then
+        printf '     (hold the board upright with the USB-C port at the bottom — BOOT is the button on the right).\n'
+    fi
     printf '  3. While still holding "BOOT", plug the RP2350 into any USB port on your Mac.\n'
     printf '  4. Wait 1 second, then release the "BOOT" button.\n'
     printf '     (A removable drive named "RP2350" will appear on your Mac.)\n'
@@ -638,9 +693,17 @@ cmd_flash_rp2350() {
 
     mkdir -p "$PERSONAL_DIR"
     printf 'passthrough\n' > "$PERSONAL_DIR/.rp2350_mode"
-    printf '\n[+] RP2350 flashed (passthrough mode). Watch its onboard LED:\n'
-    printf '    - Within ~2 seconds it should reboot and show a steady orange LED.\n'
-    printf '    - Steady orange means it is armed and ready to exploit an iPad in DFU.\n'
+    printf '\n[+] %s flashed (passthrough mode).\n' "$RP2350_BOARD_LABEL"
+    if [ "$RP2350_LED_TYPE" = "single" ]; then
+        printf '    - Within ~2 seconds it should reboot and show a breathing LED (armed & ready).\n'
+        printf '    - Fast blink = running, solid ON = pwned DFU ready, OFF = failed (auto-rearms).\n'
+    elif [ "$RP2350_LED_TYPE" = "rgb" ]; then
+        printf '    - Within ~2 seconds it should reboot and show a steady orange LED.\n'
+        printf '    - Steady orange means it is armed and ready to exploit an iPad in DFU.\n'
+    else
+        printf '    - Within ~2 seconds it should reboot and arm (no onboard LED is driven for "%s").\n' "$RP2350_BOARD"
+        printf '    - Connect your PIO-USB breakout on %s.\n' "$RP2350_PIO_PINS"
+    fi
     printf '    - You only need to flash the RP2350 once (you can keep it plugged into a Mac USB port).\n'
 }
 
@@ -703,8 +766,25 @@ cmd_stage_stick() {
 }
 
 cmd_build_stick() {
-    local set="${1:-${BOOTSET_NAME:-${RELEASE_PROFILE}-${BOARD}}}"
-    "$REPO/scripts/build-rp2350-stick.sh" "$set"
+    local set=""
+    while [ $# -gt 0 ]; do
+        case "$1" in
+            --board) RP2350_BOARD="${2:?--board requires a board name}"; shift 2 ;;
+            --board=*)
+                RP2350_BOARD="${1#*=}"
+                [ -n "$RP2350_BOARD" ] || die "--board requires a non-empty board name"
+                shift
+                ;;
+            -*) die "Unknown option: $1 (use [bootset] [--board <rp2350_board>])" ;;
+            *)
+                [ -z "$set" ] || die "Unexpected argument: $1"
+                set="$1"; shift
+                ;;
+        esac
+    done
+    require_rp2350_board
+    set="${set:-${BOOTSET_NAME:-${RELEASE_PROFILE}-${BOARD}}}"
+    "$REPO/scripts/build-rp2350-stick.sh" "$set" --board "$RP2350_BOARD"
 }
 
 cmd_flash_stick() {
@@ -713,22 +793,32 @@ cmd_flash_stick() {
         case "$1" in
             --fallback) variant="fallback"; shift ;;
             --vdm) variant="vdm"; shift ;;
-            *) die "Unknown option: $1 (use --vdm or --fallback)" ;;
+            --board) RP2350_BOARD="${2:?--board requires a board name}"; shift 2 ;;
+            --board=*)
+                RP2350_BOARD="${1#*=}"
+                [ -n "$RP2350_BOARD" ] || die "--board requires a non-empty board name"
+                shift
+                ;;
+            *) die "Unknown option: $1 (use --vdm, --fallback, or --board <rp2350_board>)" ;;
         esac
     done
-    local uf2="$REPO/out/rp2350/usbliter8.waveshare_rp2350_usb_a.stick264.${variant}.uf2"
+    require_rp2350_board
+    local uf2="$REPO/out/rp2350/usbliter8.${RP2350_BOARD}.stick264.${variant}.uf2"
     if [ ! -s "$uf2" ]; then
-        info "Stick UF2 not built yet — building now..."
-        cmd_build_stick
+        info "Stick UF2 for $RP2350_BOARD not built yet — building now..."
+        cmd_build_stick --board "$RP2350_BOARD"
     fi
     [ -s "$uf2" ] || die "Missing stick UF2: $uf2"
 
-    banner "Flash Experimental Standalone RP2350 macOS Boot Stick ($variant)"
+    banner "Flash Experimental Standalone $RP2350_BOARD_LABEL macOS Boot Stick ($variant)"
     printf 'UF2: %s (%s)\n\n' "$uf2" "$(du -h "$uf2" | awk '{print $1}')"
     printf 'Steps:\n'
-    printf '  1. Unplug the Waveshare RP2350-USB-A dongle.\n'
-    printf '  2. Hold down its small BOOT button (hold the board upright with the USB-C port at the\n'
-    printf '     bottom — BOOT is the button on the right), plug it into your Mac, then release BOOT.\n'
+    printf '  1. Unplug the %s dongle.\n' "$RP2350_BOARD_LABEL"
+    printf '  2. Hold down its BOOT / BOOTSEL button'
+    if [ "$RP2350_BOARD" = "waveshare_rp2350_usb_a" ] || [ "$RP2350_BOARD" = "waveshare_rp2350_usb_c" ]; then
+        printf ' (hold the board upright with the USB-C port at the\n     bottom — BOOT is the button on the right)'
+    fi
+    printf ', plug it into your Mac, then release BOOT.\n'
     printf '  3. Press Return once plugged in.\n'
 
     while true; do
@@ -776,9 +866,26 @@ cmd_flash_stick() {
 }
 
 cmd_setup_stick() {
-    local set="${1:-${BOOTSET_NAME:-${RELEASE_PROFILE}-${BOARD}}}"
+    local set=""
+    while [ $# -gt 0 ]; do
+        case "$1" in
+            --board) RP2350_BOARD="${2:?--board requires a board name}"; shift 2 ;;
+            --board=*)
+                RP2350_BOARD="${1#*=}"
+                [ -n "$RP2350_BOARD" ] || die "--board requires a non-empty board name"
+                shift
+                ;;
+            -*) die "Unknown option: $1 (use [bootset] [--board <rp2350_board>])" ;;
+            *)
+                [ -z "$set" ] || die "Unexpected argument: $1"
+                set="$1"; shift
+                ;;
+        esac
+    done
+    require_rp2350_board
+    set="${set:-${BOOTSET_NAME:-${RELEASE_PROFILE}-${BOARD}}}"
     banner "Experimental: Standalone RP2350 USB-Stick Mode (Untethered)"
-    printf 'This experimental mode configures your iPad and Waveshare RP2350-USB-A dongle so you\n'
+    printf 'This experimental mode configures your iPad and %s dongle so you\n' "$RP2350_BOARD_LABEL"
     printf 'can boot macOS %s anywhere with no Mac connected — just plug into the RP2350 & enter DFU.\n' "${MAC_VERSION:-27.3.1}"
     printf '(You can switch back to standard Mac-tethered RP2350 passthrough mode anytime from the menu.)\n\n'
 
@@ -824,15 +931,15 @@ cmd_setup_stick() {
     fi
 
     # 3. Build standalone RP2350 stick UF2
-    printf '\nStep 2/3 — Build standalone RP2350 USB-stick firmware (.uf2)...\n'
-    cmd_build_stick "$set"
+    printf '\nStep 2/3 — Build standalone RP2350 (%s) USB-stick firmware (.uf2)...\n' "$RP2350_BOARD"
+    cmd_build_stick "$set" --board "$RP2350_BOARD"
 
     # 4. Flash standalone RP2350 stick UF2
-    printf '\nStep 3/3 — Flash standalone USB-stick firmware onto your Waveshare RP2350-USB-A...\n'
+    printf '\nStep 3/3 — Flash standalone USB-stick firmware onto your %s...\n' "$RP2350_BOARD_LABEL"
     if ask_yes_no "Flash the standalone USB-stick firmware onto your RP2350 now?" "Y"; then
-        cmd_flash_stick
+        cmd_flash_stick --board "$RP2350_BOARD"
     else
-        printf '\nYou can flash it anytime with: ./start.sh flash-stick\n\n'
+        printf '\nYou can flash it anytime with: ./start.sh flash-stick --board %s\n\n' "$RP2350_BOARD"
         print_stick_boot_instructions
     fi
 }
@@ -1517,40 +1624,60 @@ cmd_guided_boot() {
             fi
         fi
 
+        require_rp2350_board
+        local rp_port_desc="RP2350 USB-A port using the short USB-C <-> USB-A cable"
+        if [ "$RP2350_BOARD" = "waveshare_rp2350_usb_c" ]; then
+            rp_port_desc="RP2350 PIO USB-C port (host mode)"
+        elif [ "$RP2350_BOARD" != "waveshare_rp2350_usb_a" ]; then
+            rp_port_desc="RP2350 PIO-USB port ($RP2350_PIO_PINS)"
+        fi
+
         if [ "$rp_mode" = "stick" ]; then
-            printf '\nStep 2 of 3 — Exploit DFU with Waveshare RP2350-USB-A (dual-mode stick firmware):\n'
+            printf '\nStep 2 of 3 — Exploit DFU with %s (dual-mode stick firmware):\n' "$RP2350_BOARD_LABEL"
             printf '  1. Unplug the USB-C <-> USB-C cable from the iPad.\n'
-            printf '  2. Make sure your RP2350-USB-A is plugged into your Mac (or power) and check its idle LED:\n'
-            printf '       - Steady magenta = Dev Passthrough Mode (needed here).\n'
-            printf '       - Steady amber   = Standalone Stick Mode -> tap the BOOT button once while idle\n'
-            printf '         (with the board upright and USB-C port at the bottom, BOOT is the right button)\n'
-            printf '         to switch amber -> magenta (the choice is saved in flash across unplugs).\n'
-            printf '  3. Plug the iPad into the RP2350 USB-A port using the short USB-C <-> USB-A cable.\n'
-            printf '  4. Watch the RP2350 LED:\n'
-            printf '       magenta -> solid blue (running ~1-2s) -> solid green (pwned DFU ready)\n'
-            printf '     (If it turns red or stays blue >8s, it auto-rearms back to magenta —\n'
-            printf '      unplug the iPad and retry from Step 1.)\n'
+            printf '  2. Make sure your %s is plugged into your Mac (or power) in Dev Passthrough Mode:\n' "$RP2350_BOARD_LABEL"
+            if [ "$RP2350_LED_TYPE" = "single" ]; then
+                printf '       - Slow blink = Dev Passthrough Mode (needed here); breathing = Stick Mode (tap BOOTSEL once to toggle).\n'
+            elif [ "$RP2350_LED_TYPE" = "rgb" ]; then
+                printf '       - Steady magenta = Dev Passthrough Mode (needed here); steady amber = Stick Mode (tap BOOT once to toggle).\n'
+            else
+                printf '       - Onboard LED is not driven for "%s" (tap BOOT/BOOTSEL once if in Stick Mode).\n' "$RP2350_BOARD"
+            fi
+            printf '  3. Plug the iPad into the %s.\n' "$rp_port_desc"
+            printf '  4. Wait for the exploit to finish (~1-2s):\n'
+            if [ "$RP2350_LED_TYPE" = "single" ]; then
+                printf '       slow blink -> fast blink (running) -> solid ON (pwned DFU ready)\n'
+            elif [ "$RP2350_LED_TYPE" = "rgb" ]; then
+                printf '       magenta -> solid blue (running ~1-2s) -> solid green (pwned DFU ready)\n'
+            else
+                printf '       wait ~2-3s (or check USB serial logs) for pwned DFU ready\n'
+            fi
         elif [ "$rp_mode" = "passthrough" ]; then
-            printf '\nStep 2 of 3 — Exploit DFU with Waveshare RP2350-USB-A (passthrough firmware):\n'
+            printf '\nStep 2 of 3 — Exploit DFU with %s (passthrough firmware):\n' "$RP2350_BOARD_LABEL"
             printf '  1. Unplug the USB-C <-> USB-C cable from the iPad.\n'
-            printf '  2. Make sure your RP2350-USB-A is plugged into your Mac and its LED is steady orange.\n'
-            printf '     (If its LED is not steady orange, unplug and replug the RP2350 and wait ~2 seconds.)\n'
-            printf '  3. Plug the iPad into the RP2350 USB-A port using the short USB-C <-> USB-A cable.\n'
-            printf '  4. Watch the RP2350 LED:\n'
-            printf '       orange -> solid blue (running ~1-2s) -> solid green (pwned DFU ready)\n'
-            printf '     (If it turns red or stays blue >8s, it auto-rearms back to orange —\n'
-            printf '      unplug the iPad and retry from Step 1.)\n'
+            printf '  2. Make sure your %s is plugged into your Mac and armed.\n' "$RP2350_BOARD_LABEL"
+            printf '  3. Plug the iPad into the %s.\n' "$rp_port_desc"
+            printf '  4. Wait for the exploit to finish (~1-2s):\n'
+            if [ "$RP2350_LED_TYPE" = "single" ]; then
+                printf '       breathing -> fast blink (running) -> solid ON (pwned DFU ready)\n'
+            elif [ "$RP2350_LED_TYPE" = "rgb" ]; then
+                printf '       orange -> solid blue (running ~1-2s) -> solid green (pwned DFU ready)\n'
+            else
+                printf '       wait ~2-3s (or check USB serial logs) for pwned DFU ready\n'
+            fi
         else
-            printf '\nStep 2 of 3 — Exploit DFU with Waveshare RP2350-USB-A:\n'
+            printf '\nStep 2 of 3 — Exploit DFU with %s:\n' "$RP2350_BOARD_LABEL"
             printf '  1. Unplug the USB-C <-> USB-C cable from the iPad.\n'
-            printf '  2. Make sure your RP2350-USB-A is plugged into your Mac and check its idle LED:\n'
-            printf '       - Passthrough firmware: steady orange.\n'
-            printf '       - Dual-mode stick firmware: steady magenta (if steady amber, tap BOOT once —\n'
-            printf '         the right button when holding the board upright with USB-C at the bottom — to swap to magenta).\n'
-            printf '  3. Plug the iPad into the RP2350 USB-A port using the short USB-C <-> USB-A cable.\n'
-            printf '  4. Watch the RP2350 LED:\n'
-            printf '       orange/magenta -> solid blue (running ~1-2s) -> solid green (pwned DFU ready)\n'
-            printf '     (If it turns red or stays blue >8s, it auto-rearms — unplug the iPad and retry from Step 1.)\n'
+            printf '  2. Make sure your %s is plugged into your Mac and armed (Dev Mode if using stick firmware).\n' "$RP2350_BOARD_LABEL"
+            printf '  3. Plug the iPad into the %s.\n' "$rp_port_desc"
+            printf '  4. Wait for the exploit to finish (~1-2s):\n'
+            if [ "$RP2350_LED_TYPE" = "single" ]; then
+                printf '       breathing/slow blink -> fast blink (running) -> solid ON (pwned DFU ready)\n'
+            elif [ "$RP2350_LED_TYPE" = "rgb" ]; then
+                printf '       orange/magenta -> solid blue (running ~1-2s) -> solid green (pwned DFU ready)\n'
+            else
+                printf '       wait ~2-3s (or check USB serial logs) for pwned DFU ready\n'
+            fi
         fi
 
         printf '\nStep 3 of 3 — Move iPad back to your Mac DFU port:\n'
@@ -1853,13 +1980,13 @@ wizard_print_status() {
 
     printf 'Current setup status (%s / %s):\n' "$BOARD" "$SCRATCH_DIR"
     printf '  %s 1. Host tools, Python venv, & macvdmtool\n' "$m_tools"
-    printf '  %s 2. Waveshare RP2350-USB-A passthrough firmware (.uf2) built\n' "$m_uf2"
+    printf '  %s 2. RP2350 (%s) passthrough firmware (.uf2) built\n' "$m_uf2" "$RP2350_BOARD"
     printf '  %s 3. IPSWs & KDK downloaded, firmware extracted, & macOS rootfs staged\n' "$m_tar"
     printf '  %s 4. Per-device Apple APTicket fetched\n' "$m_tkt"
     printf '  %s 5. Ramdisk, macOS, & NVMe fsboot bootsets built and verified\n' "$m_boot"
     printf '  %s 6. macOS installed onto split APFS volumes (Macintosh HD / Data / Preboot / VM)\n' "$m_inst"
     printf '  %s 7. NVMe boot files staged onto iPad Preboot (fast boot & experimental USB stick)\n' "$m_nvme"
-    printf '  %s 8. Experimental standalone RP2350 USB-stick firmware (.uf2) built\n' "$m_stick"
+    printf '  %s 8. Experimental standalone RP2350 (%s) USB-stick firmware (.uf2) built\n' "$m_stick" "$RP2350_BOARD"
     if [ "${MACOSONIPAD_STAGE_ROSETTA_CRYPTEX:-1}" = "1" ] || [ -f "$PERSONAL_DIR/.rosetta_installed" ]; then
         printf '  Rosetta 2 (Intel x86_64): enabled (~16.5 GB)\n'
     else
@@ -1897,12 +2024,12 @@ wizard_post_boot_extras() {
 cmd_wizard_full() {
     banner "macOS on iPad — Guided End-to-End Setup & Install Wizard"
     printf 'This wizard guides you through every step from a fresh Mac to a running macOS desktop\n'
-    printf 'using Mac-tethered boot with your Waveshare RP2350-USB-A dongle (with an optional\n'
+    printf 'using Mac-tethered boot with your RP2350 dongle (default: Waveshare RP2350-USB-A, with an optional\n'
     printf 'experimental standalone USB-stick untethered mode at the end).\n'
     printf 'Stock iPadOS stays completely intact (macOS installs to its own split APFS volumes).\n\n'
     printf 'Hardware checklist:\n'
     printf '  - iPad Pro (A12Z, 2020: 11-inch j417/j418 or 12.9-inch j420/j421)\n'
-    printf '  - Waveshare RP2350-USB-A microcontroller\n'
+    printf '  - Waveshare RP2350-USB-A (or another RP2350 board via RP2350_BOARD)\n'
     printf '  - 1x USB-C to USB-C 3.0+ (5 Gbps+) data cable for Mac DFU port <-> iPad\n'
     printf '    (not the USB 2.0 charging cable included in the box — VDM DFU & serial require USB 3.0+ pins)\n'
     printf '  - 1x short USB-C to USB-A data cable (for RP2350 USB-A port <-> iPad)\n'
@@ -1941,7 +2068,7 @@ cmd_wizard_full() {
     fi
 
     if [ "$do_install" -eq 1 ]; then
-        printf '\nThe default install & boot flow uses your Waveshare RP2350-USB-A in passthrough mode.\n'
+        printf '\nThe default install & boot flow uses your RP2350 (%s) in passthrough mode.\n' "$RP2350_BOARD"
         printf '(You can optionally switch to experimental standalone USB-stick mode afterward.)\n'
         if ask_yes_no "Flash RP2350 passthrough firmware now? (Skip if already in passthrough mode)" "Y"; then
             cmd_flash_rp2350
