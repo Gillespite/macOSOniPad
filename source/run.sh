@@ -1861,7 +1861,7 @@ wizard_configure_env() {
     # Scratch disk selection: ~90 GB for IPSWs and extracted files, plus ~70 GB while the archives are built
     local avail_gb need_gb used_gb
     mkdir -p "$SCRATCH_DIR"
-    used_gb="$(du -sg "$SCRATCH_DIR" 2>/dev/null | awk '{print $1}')"
+    used_gb="$({ du -sg "$SCRATCH_DIR" 2>/dev/null || true; } | awk '{print $1}')"
     need_gb=$((${used_gb:-0} < 84 ? 150 - ${used_gb:-0} : 66))
     [ -s "$SCRATCH_DIR/${RELEASE_PROFILE}-${MAC_BUILD}-ipad.system.tar" ] && need_gb=10
     avail_gb="$(df -g "$SCRATCH_DIR" | awk 'NR==2 {print $4}')"

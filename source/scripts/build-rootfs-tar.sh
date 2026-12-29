@@ -53,7 +53,8 @@ check_space() { # dir, GB
 }
 IMG_GB=38 TAR_GB=33 ROSETTA_HINT=" Skipping Rosetta 2 saves about 34 GB here."
 if [ "${MACOSONIPAD_STAGE_ROSETTA_CRYPTEX:-1}" = "0" ]; then IMG_GB=21 TAR_GB=16 ROSETTA_HINT=""; fi
-if [ "$(stat -f %d "$(dirname "$IMG")")" = "$(stat -f %d "$(dirname "$OUT_TAR")")" ]; then
+disk_of() { df -k "$1" | awk 'NR==2 {sub(/s[0-9]+(s[0-9]+)?$/, "", $1); print $1}'; } # APFS volumes on one disk share the free space
+if [ "$(disk_of "$(dirname "$IMG")")" = "$(disk_of "$(dirname "$OUT_TAR")")" ]; then
     check_space "$(dirname "$OUT_TAR")" $((IMG_GB + TAR_GB))
 else
     check_space "$(dirname "$IMG")" "$IMG_GB"
