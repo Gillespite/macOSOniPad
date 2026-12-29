@@ -175,14 +175,16 @@ if [ "$VOLUME_LAYOUT" = "split" ]; then
         [ -e "$SPLIT_DATA/$_hp" ] || [ -L "$SPLIT_DATA/$_hp" ] && chflags -h hidden "$SPLIT_DATA/$_hp" 2>/dev/null || true
     done
 
+    # --no-read-sparse: ipad_ramdiskd does not know the sparse format, in which tar stores
+    # cryptex1/current/os.dmg otherwise. It ended up as GNUSparseFile.0/os.dmg.
     OUT_BASE="${OUT_TAR%.tar}"
     SYS_TAR="${OUT_BASE}.system.tar"
     DATA_TAR="${OUT_BASE}.data.tar"
     PREBOOT_TAR="${OUT_BASE}.preboot.tar"
     rm -f "${SYS_TAR}.tmp" "${DATA_TAR}.tmp" "${PREBOOT_TAR}.tmp"
-    COPYFILE_DISABLE=1 tar --format pax ${TAR_OWN_ARGS[@]+"${TAR_OWN_ARGS[@]}"} -cf "${SYS_TAR}.tmp" -C "$STAGE_DIR" .
-    COPYFILE_DISABLE=1 tar --format pax ${TAR_OWN_ARGS[@]+"${TAR_OWN_ARGS[@]}"} -cf "${DATA_TAR}.tmp" -C "$SPLIT_DATA" .
-    COPYFILE_DISABLE=1 tar --format pax ${TAR_OWN_ARGS[@]+"${TAR_OWN_ARGS[@]}"} -cf "${PREBOOT_TAR}.tmp" -C "$SPLIT_PREBOOT" .
+    COPYFILE_DISABLE=1 /usr/bin/tar --format pax --no-read-sparse ${TAR_OWN_ARGS[@]+"${TAR_OWN_ARGS[@]}"} -cf "${SYS_TAR}.tmp" -C "$STAGE_DIR" .
+    COPYFILE_DISABLE=1 /usr/bin/tar --format pax --no-read-sparse ${TAR_OWN_ARGS[@]+"${TAR_OWN_ARGS[@]}"} -cf "${DATA_TAR}.tmp" -C "$SPLIT_DATA" .
+    COPYFILE_DISABLE=1 /usr/bin/tar --format pax --no-read-sparse ${TAR_OWN_ARGS[@]+"${TAR_OWN_ARGS[@]}"} -cf "${PREBOOT_TAR}.tmp" -C "$SPLIT_PREBOOT" .
     mv "${SYS_TAR}.tmp" "$SYS_TAR"
     mv "${DATA_TAR}.tmp" "$DATA_TAR"
     mv "${PREBOOT_TAR}.tmp" "$PREBOOT_TAR"
@@ -195,7 +197,7 @@ else
     echo "[3/3] Packing single-volume PAX tarball -> $OUT_TAR ..."
     TMP_TAR="${OUT_TAR}.tmp"
     rm -f "$TMP_TAR"
-    COPYFILE_DISABLE=1 tar --format pax ${TAR_OWN_ARGS[@]+"${TAR_OWN_ARGS[@]}"} -cf "$TMP_TAR" -C "$STAGE_DIR" .
+    COPYFILE_DISABLE=1 /usr/bin/tar --format pax --no-read-sparse ${TAR_OWN_ARGS[@]+"${TAR_OWN_ARGS[@]}"} -cf "$TMP_TAR" -C "$STAGE_DIR" .
     mv "$TMP_TAR" "$OUT_TAR"
 
     echo "[OK] Pre-staged macOS ${MAC_VERSION:-$MAC_BUILD} (${MAC_BUILD}) rootfs archive ready:"
