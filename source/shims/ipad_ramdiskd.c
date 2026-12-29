@@ -733,7 +733,7 @@ static void handle_client(int cfd) {
                 char bsd[64] = {0};
                 char name[256] = {0};
                 int64_t role = -1;
-                int encrypted = 1;
+                int encrypted = 0; /* iPadOS only sets "Encrypted" on encrypted volumes */
                 int64_t used = 0;
 
                 void *p = fn_prop(svc, k_bsd, NULL, 0);
