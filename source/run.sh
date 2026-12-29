@@ -2084,7 +2084,11 @@ case "$SUB" in
     uart-exec)          "$PYTHON" "$REPO/tools/uart_shell.py" exec "$@" ;;
     uart-shell)         "$PYTHON" "$REPO/tools/uart_shell.py" interactive "$@" ;;
     wifi-join)          cmd_wifi_join "$@" ;;
-    ramdisk)            cmd_guided_boot ramdisk "$@" ;;
+    ramdisk)
+        cmd_guided_boot ramdisk "$@"
+        info "The ramdisk only waits for commands now, the iPad keeps showing the Apple logo and progress bar."
+        info "Next: ./start.sh install (install macOS) or ./start.sh delete-install (remove an earlier install)"
+        ;;
     install)            cmd_install "$@" ;;
     install-rosetta)    cmd_install_rosetta "$@" ;;
     delete-install)     cmd_delete_install "$@" ;;
