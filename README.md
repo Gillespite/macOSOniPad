@@ -27,6 +27,7 @@ As of right now, this project supports running macOS Golden Gate 27.3.1 on iPad 
 Yes. Waveshare RP2350-USB-A is recommended because it includes a pre-wired PIO USB-A port (no soldering required), but other RP2350 boards are supported via `RP2350_BOARD=<board>` (in `source/config.env` or the environment) or `--board <board>` on `flash-rp2350`, `stick`, `build-stick`, and `flash-stick`:
 - `waveshare_rp2350_usb_a` (default)
 - `waveshare_rp2350_usb_c` (same RP2350A pinout as USB-A; ensure the PIO USB-C port is configured for host mode)
+- `waveshare_rp2350_usb_cm` (USB-C plug that goes straight into the iPad, for `stick` mode). The board ships as a USB device, so the iPad does not see it: move the CC resistor from the "Sink" to the "Source" pads. 56 kΩ is the USB default there, 10 kΩ was tested. After the exploit the LED blinks white: unplug the power cable from the RP2350 for about 3 seconds, the board stays in the iPad.
 - `pico2` (Raspberry Pi Pico 2 — wire a USB-A female breakout to `GP12` D+ / `GP13` D- / 5V / GND)
 - `waveshare_rp2350_zero` (wire USB-A breakout to `GP12` D+ / `GP13` D- / 5V / GND)
 - `pimoroni_tiny2350` (wire USB-A breakout to `GP2` D+ / `GP3` D- / 5V / GND)

@@ -27,7 +27,7 @@ while [ $# -gt 0 ]; do
         -h|--help)
             echo "Usage: $0 [--board <rp2350_board>]"
             echo "  Supported boards: waveshare_rp2350_usb_a (default), waveshare_rp2350_usb_c,"
-            echo "  pico2, waveshare_rp2350_zero, pimoroni_tiny2350, or any RP2350 PICO_BOARD."
+            echo "  waveshare_rp2350_usb_cm, pico2, waveshare_rp2350_zero, pimoroni_tiny2350, or any RP2350 PICO_BOARD."
             exit 0
             ;;
         *) echo "Error: Unknown option: $1 (use --board <name>)" >&2; exit 1 ;;
@@ -73,7 +73,8 @@ echo "[*] usbliter8-t8027 commit: $RESOLVED_COMMIT ($SRC)"
 
 # 1b. Patch CMakeLists.txt, main.c, passthrough.c, & led.c for board portability & fast auto-rearm.
 #     Touches ONLY CMake link libs, post-exploit idle/passthrough, and LED transitions (zero impact on PIO USB timing).
-git -C "$SRC" checkout -- CMakeLists.txt main.c passthrough.c led.c >/dev/null 2>&1 || true
+git -C "$SRC" checkout -- CMakeLists.txt main.c passthrough.c led.c pio_usb >/dev/null 2>&1 || true
+rp2350_add_boards "$SRC"
 python3 - "$SRC/CMakeLists.txt" "$SRC/main.c" "$SRC/passthrough.c" "$SRC/led.c" <<'PY'
 import sys
 from pathlib import Path
@@ -358,6 +359,7 @@ for pair in "vdm:1" "fallback:0"; do
     echo "[*] Building usbliter8-t8027 passthrough ($RP2350_BOARD, T8027_RELAY_DFU_LAYOUT=$lay)..."
     cmake -S "$SRC" -B "$bdir" -G Ninja \
         -DPICO_BOARD="$RP2350_PICO_BOARD" \
+        -DUSBLITER8_BOARD="$RP2350_USBLITER8_BOARD" \
         -DPICO_SDK_PATH="$PICO_SDK_PATH" \
         -DPICO_TOOLCHAIN_PATH="$TOOLCHAIN" \
         -DUSBLITER8_RP2350_SYS_KHZ=264000 \

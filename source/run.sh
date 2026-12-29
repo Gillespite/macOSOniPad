@@ -578,10 +578,27 @@ print_stick_boot_instructions() {
         printf '  2. Connect the iPad to the RP2350 USB-A port using a short USB-A <-> USB-C data cable.\n\n'
     elif [ "$RP2350_BOARD" = "waveshare_rp2350_usb_c" ]; then
         printf '  2. Connect the iPad to the RP2350 PIO USB-C port (configured for host mode).\n\n'
+    elif [ "$RP2350_BOARD" = "waveshare_rp2350_usb_cm" ]; then
+        printf '  2. Plug the RP2350 USB-C plug into the iPad (its CC resistor has to be on "Source", see the README).\n\n'
     else
         printf '  2. Connect the iPad to your PIO-USB breakout on %s using a short USB data cable.\n\n' "$RP2350_PIO_PINS"
     fi
+    if [ "$RP2350_LED_TYPE" = "rgb" ]; then
+        printf 'Easiest way into DFU — let the LED guide you, starting from the iPad recovery screen:\n'
+        printf '  1. Tap BOOT on the RP2350. The LED blinks amber for 3 seconds: get ready.\n'
+        printf '  2. White/magenta: hold Top + physical Vol Down (farther from the Top button).\n'
+        printf '  3. Steady magenta: release Top, keep holding Vol Down until the LED turns blue.\n'
+        printf '     Red means the iPad did not reach DFU: tap BOOT and try again.\n'
+        printf '  The RP2350 reboots the iPad itself at the right moment, so this works only from the\n'
+        printf '  recovery screen (the LED flashes green while it sees the iPad there).\n\n'
+        printf 'Without the recovery screen:\n'
+    fi
     print_button_dfu_instructions
+    if [ "$RP2350_BOARD" = "waveshare_rp2350_usb_cm" ]; then
+        printf '\nOne more step on this board, when the LED blinks white after blue:\n'
+        printf '  Unplug the power cable from the RP2350 for ~3 seconds (the LED must go out), then plug it\n'
+        printf '  back in. The RP2350 stays in the iPad and continues on its own. Without this macOS does not start.\n'
+    fi
     printf '\nRP2350 LED sequence & dual-mode toggle (persisted in RP2350 flash):\n'
     if [ "$RP2350_LED_TYPE" = "single" ]; then
         printf '  - Breathing LED:  Standalone Stick Mode (Experimental) — waiting for DFU (boots macOS from NVMe, no Mac)\n'
@@ -593,7 +610,7 @@ print_stick_boot_instructions() {
     elif [ "$RP2350_LED_TYPE" = "rgb" ]; then
         printf '  - Steady amber:   Standalone Stick Mode (Experimental) — waiting for DFU (boots macOS from NVMe, no Mac)\n'
         printf '  - Steady magenta: Dev Passthrough Mode — waiting for DFU (for Mac USB / UART / ramdisk)\n'
-        printf '    -> Press the BOOT button once while idle (steady amber or magenta) to toggle modes;\n'
+        printf '    -> Hold the BOOT button for 3 seconds while idle (steady amber or magenta) to toggle modes;\n'
         printf '       the selection is saved in flash and persists across unplugs/reboots.\n'
         if [ "$RP2350_BOARD" = "waveshare_rp2350_usb_a" ] || [ "$RP2350_BOARD" = "waveshare_rp2350_usb_c" ]; then
             printf '       (Hold the RP2350 board upright with the USB-C port at the bottom: BOOT is the\n'
@@ -804,8 +821,8 @@ cmd_flash_stick() {
     done
     require_rp2350_board
     local uf2="$REPO/out/rp2350/usbliter8.${RP2350_BOARD}.stick264.${variant}.uf2"
-    if [ ! -s "$uf2" ]; then
-        info "Stick UF2 for $RP2350_BOARD not built yet — building now..."
+    if [ ! -s "$uf2" ] || [ "$uf2" -ot "$REPO/scripts/rp2350-stick-dfu-guide.patch" ]; then
+        info "Stick UF2 for $RP2350_BOARD not built yet or older than its sources — building now..."
         cmd_build_stick --board "$RP2350_BOARD"
     fi
     [ -s "$uf2" ] || die "Missing stick UF2: $uf2"
@@ -1639,7 +1656,7 @@ cmd_guided_boot() {
             if [ "$RP2350_LED_TYPE" = "single" ]; then
                 printf '       - Slow blink = Dev Passthrough Mode (needed here); breathing = Stick Mode (tap BOOTSEL once to toggle).\n'
             elif [ "$RP2350_LED_TYPE" = "rgb" ]; then
-                printf '       - Steady magenta = Dev Passthrough Mode (needed here); steady amber = Stick Mode (tap BOOT once to toggle).\n'
+                printf '       - Steady magenta = Dev Passthrough Mode (needed here); steady amber = Stick Mode (hold BOOT for 3 seconds to toggle).\n'
             else
                 printf '       - Onboard LED is not driven for "%s" (tap BOOT/BOOTSEL once if in Stick Mode).\n' "$RP2350_BOARD"
             fi

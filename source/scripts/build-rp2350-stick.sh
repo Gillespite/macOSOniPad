@@ -80,6 +80,7 @@ WORK_BLD="$(mktemp -d "${TMPDIR:-/tmp}/usbliter8-stick-bld.XXXXXX")"
 trap 'rm -rf "$WORK_SRC" "$WORK_IMG" "$WORK_BLD"' EXIT
 
 git -C "$UPSTREAM_SRC" archive "$USBLITER8_STICK_COMMIT" | tar -C "$WORK_SRC" -xf -
+rp2350_add_boards "$WORK_SRC"
 cp "$IBSS_STICK" "$WORK_IMG/iBSS.patched.raw"
 echo "[*] usbliter8-t8027 stick base commit: $USBLITER8_STICK_COMMIT"
 
@@ -780,6 +781,10 @@ led_p.write_text(lsrc.replace(old_none, new_none, 1))
 print("[*] Patched dual-mode stick firmware sources (BOOT-toggle persisted in flash + NVMe fsboot + fast auto-rearm)")
 PY
 
+# 3d. BOOT tap = LED guide for button DFU, BOOT 3 s = mode toggle; power-cut step for boards with USBLITER8_STICK_REPLUG
+patch -d "$WORK_SRC" -p1 -s --no-backup-if-mismatch < "$REPO/scripts/rp2350-stick-dfu-guide.patch"
+echo "[*] Added the LED guide for button DFU"
+
 # 4. Locate Pico SDK 2.2.0, pinned Arm GNU Toolchain 15.2.rel1, and xz
 command -v xz >/dev/null 2>&1 || {
     echo "Error: 'xz' is required to compress iBSS-stick for RP2350 flash (install with: brew install xz)" >&2
@@ -831,6 +836,7 @@ for pair in "vdm:1" "fallback:0"; do
     echo "[*] Building usbliter8-t8027 macOS NVMe stick firmware ($RP2350_BOARD, $tag, T8027_RELAY_DFU_LAYOUT=$lay)..."
     cmake -S "$WORK_SRC" -B "$bdir" -G Ninja \
         -DPICO_BOARD="$RP2350_PICO_BOARD" \
+        -DUSBLITER8_BOARD="$RP2350_USBLITER8_BOARD" \
         -DPICO_SDK_PATH="$PICO_SDK_PATH" \
         -DPICO_TOOLCHAIN_PATH="$TOOLCHAIN" \
         -DUSBLITER8_RP2350_SYS_KHZ=264000 \
