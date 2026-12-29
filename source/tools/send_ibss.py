@@ -114,4 +114,11 @@ def main() -> int:
 
 
 if __name__ == "__main__":
-    raise SystemExit(main())
+    import os
+
+    rc = main()
+    sys.stdout.flush()
+    sys.stderr.flush()
+    # The iPad has just left the bus. libusb_exit(), called by pyusb at exit, can deadlock with the hotplug thread of
+    # libusb that handles this, and the start would wait forever. There is nothing left to clean up, so leave directly.
+    os._exit(rc)
