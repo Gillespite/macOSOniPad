@@ -281,7 +281,7 @@ def list_apfs_volumes(sock: socket.socket) -> list[dict]:
         m_role = re.search(r'"RoleValue"\s*=\s*(\d+)', blk)
         role = int(m_role.group(1)) if m_role else -1
         m_enc = re.search(r'"Encrypted"\s*=\s*(Yes|No)', blk)
-        encrypted = (m_enc.group(1) == "Yes") if m_enc else True
+        encrypted = bool(m_enc) and m_enc.group(1) == "Yes"  # missing on unencrypted volumes
         m_used = re.search(r'"CapacityInUse"\s*=\s*(\d+)', blk)
         used_bytes = int(m_used.group(1)) if m_used else 0
         vols.append({
@@ -298,15 +298,19 @@ def list_apfs_volumes(sock: socket.socket) -> list[dict]:
     return vols
 
 
-def check_free_space(sock: socket.socket, tars: list[Path]) -> None:
-    """Stop before creating volumes if macOS does not fit. Every install adds new volumes."""
+def free_space(sock: socket.socket) -> int | None:
     rc, out = run_until_exit(sock, "LSVOL")
     m = re.search(r"^SPACE\t\d+\t(\d+)$", out, re.M)
-    if rc != 0 or not m:
+    return int(m.group(1)) if rc == 0 and m else None
+
+
+def check_free_space(sock: socket.socket, tars: list[Path]) -> None:
+    """Stop before creating volumes if macOS does not fit. Every install adds new volumes."""
+    free = free_space(sock)
+    if free is None:
         print("  Note: could not read the free space on the iPad, continuing without this check.")
         return
     old = [v for v in list_apfs_volumes(sock) if v["is_macos_candidate"]]
-    free = int(m.group(1))
     need = sum(t.stat().st_size for t in tars) + 2 * 1024**3
     gb = 1000**3
     print(f"  Free space on the iPad: {free / gb:.1f} GB, needed: about {need / gb:.1f} GB")
@@ -501,6 +505,9 @@ def main() -> None:
                 tag = "macOS install" if v["is_macos_candidate"] else "stock iPadOS (protected)"
                 enc = "encrypted" if v["encrypted"] else "unencrypted"
                 print(f"  {v['dev']:12s}  {v['name'] or '<unnamed>':18s}  role=0x{v['role']:03x}  {enc:11s}  {gb:5.2f} GB  [{tag}]")
+            free = free_space(sock)
+            if free is not None:
+                print(f"  Free space: {free / 1000**3:.1f} GB")
         elif args.cmd == "delete-install":
             vols = list_apfs_volumes(sock)
             by_dev = {v["dev"]: v for v in vols}
@@ -534,9 +541,18 @@ def main() -> None:
             # Delete in reverse slice order (VM -> Preboot -> Data -> Macintosh HD)
             for v in sorted(targets, key=lambda x: x["slice"], reverse=True):
                 print(f"  Deleting {v['dev']} ('{v['name']}')...")
-                rc, out = run_until_exit(sock, f"RMVOL {v['dev']}")
+                try:
+                    rc, out = run_until_exit(sock, f"RMVOL {v['dev']}")
+                except OSError:
+                    rc, out = 1, ""
                 if out.strip():
                     print("   ", out.strip())
+                elif rc != 0:
+                    raise SystemExit(
+                        f"The iPad stopped answering while deleting {v['dev']}, it probably restarted."
+                        "\nBoot the ramdisk again (./start.sh ramdisk) and check what is left:"
+                        " source/scripts/install-ramdisk.sh lsvol"
+                    )
                 if rc != 0:
                     raise SystemExit(f"Failed to delete {v['dev']} (exit {rc})")
             if has_v2:
