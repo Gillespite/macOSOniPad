@@ -13464,6 +13464,37 @@ def patch_sysv_shm(fk: FilesetKernel, tbl_va: int, sc_map: dict[int, int], cave_
     _retarget_sysent(fk, tbl_va, 265, shm_syms["cave_shmget"], 3, 12, "shmget", rtype=1)
 
 
+def patch_named_semaphores_any_team(fk: FilesetKernel, sc_map: dict[int, int]) -> None:
+    """Let programs of different developers use the same named semaphore, as on macOS.
+
+    The iPadOS kernel keeps the semaphores of every team apart (psem_get_teamid), so sem_open() does not find the one
+    that a program of another team, or one without a team, has created.
+    """
+    calls = []
+    for number in (268, 270):  # sem_open, sem_unlink
+        start = sc_map[number]
+        hits = [
+            va
+            for va in range(start, start + 0x100, 4)
+            if fk.read_u32(va) >> 26 == 0x25  # bl   csproc_get_teamid
+            and fk.read_u32(va + 4) & 0xFF00001F == 0xB4000000  # cbz  x0, no team
+            and fk.read_u32(va + 8) & 0xFFFFFFE0 == 0xAA0003E0  # mov  xN, x0
+            and fk.read_u32(va + 12) >> 26 == 0x25  # bl   strlen
+            and fk.read_u32(va + 16) == 0xF1007C1F  # cmp  x0, #31              PSEMTEAMIDLEN
+        ]
+        if len(hits) != 1:
+            raise LookupError(f"Expected 1 use of the team in syscall {number}, found {len(hits)}")
+        calls += hits
+    for name, va in zip(("open", "unlink"), calls):
+        fk.patch_u32(
+            f"xnu.sem_{name}_any_team",
+            va,
+            0xD2800000,  # mov x0, #0
+            expected_insn=fk.read_u32(va),
+            note="Named semaphores are shared by the programs of all teams",
+        )
+
+
 def patch_cs_validation_category_fallback(fk: FilesetKernel) -> None:
     """Synthesize macOS CS_OPS_VALIDATION_CATEGORY when iPadOS AMFI leaves it INVALID (0).
 
@@ -14468,6 +14499,7 @@ def _apply_all_kernel_patches_inner(
     patch_cs_validation_category_fallback(fk)
     if not restore_ramdisk:
         patch_sysv_shm(fk, tbl_va, sc_map, Path(cave_src).parent)
+        patch_named_semaphores_any_team(fk, sc_map)
     if os.environ.get("MACOSONIPAD_S2IDLE", "1") == "1":
         patch_s2idle_sleep(fk)
     if os.environ.get("MACOSONIPAD_DEBUG_EXC") == "1":
