@@ -841,7 +841,7 @@ cmd_boot_nvme() {
     local set="${1:-${BOOTSET_NAME:-${RELEASE_PROFILE}-${BOARD}}}"
     shift || true
     local uart_secs=45
-    local from_recovery=0
+    local from_recovery=0 serial_ok=1
     while [ $# -gt 0 ]; do
         case "$1" in
             --uart-secs) uart_secs="${2:?--uart-secs requires integer}"; shift 2 ;;
@@ -863,11 +863,11 @@ cmd_boot_nvme() {
 
     if [ "${MACOSONIPAD_AUTO_SERIAL:-1}" = "1" ] && [ -x "$MACVDMTOOL" ]; then
         info "Enabling USB-C SBU UART serial console (/dev/cu.debug-console)..."
-        run_sudo "$MACVDMTOOL" serial || warn "macvdmtool serial returned non-zero (continuing)"
+        run_sudo "$MACVDMTOOL" serial || { serial_ok=0; warn "macvdmtool serial returned non-zero (continuing)"; }
     fi
 
-    if [ ! -e /dev/cu.debug-console ]; then
-        info "Triggering NVMe fsboot via 'bootx' (no UART console detected)..."
+    if [ "$serial_ok" -eq 0 ] || [ ! -e /dev/cu.debug-console ]; then
+        info "Triggering NVMe fsboot via 'bootx' without UART log (no serial connection) — watch the iPad screen."
         "$IRECOVERY" -c bootx
         return 0
     fi
@@ -1019,7 +1019,7 @@ cmd_boot_from_recovery() {
     local set="${1:?usage: ./run.sh boot-from-recovery <bootset> [--uart-secs N] [--single-user]}"
     shift
     local uart_secs=25
-    local single_user=0
+    local single_user=0 serial_ok=1
     while [ $# -gt 0 ]; do
         case "$1" in
             --uart-secs) uart_secs="${2:?--uart-secs requires integer}"; shift 2 ;;
@@ -1045,7 +1045,7 @@ cmd_boot_from_recovery() {
 
     if [ "${MACOSONIPAD_AUTO_SERIAL:-1}" = "1" ] && [ -x "$MACVDMTOOL" ]; then
         info "Enabling USB-C SBU UART serial console (/dev/cu.debug-console)..."
-        run_sudo "$MACVDMTOOL" serial || warn "macvdmtool serial returned non-zero (continuing boot)"
+        run_sudo "$MACVDMTOOL" serial || { serial_ok=0; warn "macvdmtool serial returned non-zero (continuing boot)"; }
     fi
 
     info "[1/6] Chainloading patched 22G100 iBEC with boot-args ($(cat "$bootargs_file"))..."
@@ -1141,8 +1141,9 @@ cmd_boot_from_recovery() {
     info "[5/6] Uploading patched kernelcache.img4 last..."
     "$IRECOVERY" -f "$bd/kernelcache.img4"
 
-    if [ ! -e /dev/cu.debug-console ]; then
-        warn "[6/6] /dev/cu.debug-console not present — executing bootx without UART verification (watch the iPad screen)."
+    # /dev/cu.debug-console always exists on Apple silicon, so it says nothing about the connection.
+    if [ "$serial_ok" -eq 0 ] || [ ! -e /dev/cu.debug-console ]; then
+        warn "[6/6] No serial connection — executing bootx without UART verification (watch the iPad screen)."
         "$IRECOVERY" -c bootx
         return 0
     fi
@@ -1393,6 +1394,13 @@ cmd_delete_install() {
     info "macOS install removed. You can reboot normally into stock iPadOS or run ./start.sh to reinstall."
 }
 
+ramdisk_answers() {
+    # A silent UART does not mean that the ramdisk failed, so ask it before starting over.
+    [ "$1" = "ramdisk" ] || return 1
+    "$PYTHON" "$REPO/scripts/install-ramdisk.sh" ping >/dev/null 2>&1 || return 1
+    info "The boot step reported an error, but the ramdisk answers over USB."
+}
+
 cmd_guided_boot() {
     local mode="$1"
     local set uart_secs label use_nvme=0
@@ -1437,6 +1445,7 @@ cmd_guided_boot() {
             elif ( cmd_ibss "$set" && cmd_boot_from_recovery "$set" --uart-secs "$uart_secs" ); then
                 break
             fi
+            if ramdisk_answers "$mode"; then break; fi
             warn "Direct boot from already-pwned DFU failed or timed out."
             if ! ask_yes_no "Start a fresh DFU -> RP2350 -> Mac cycle?" "Y"; then
                 return 1
@@ -1453,6 +1462,7 @@ cmd_guided_boot() {
                 elif ( cmd_boot_from_recovery "$set" --uart-secs "$uart_secs" ); then
                     break
                 fi
+                if ramdisk_answers "$mode"; then break; fi
                 warn "Direct boot from Recovery failed or timed out."
                 if ! ask_yes_no "Start a fresh DFU -> RP2350 -> Mac cycle?" "Y"; then
                     return 1
@@ -1481,6 +1491,7 @@ cmd_guided_boot() {
                 elif ( cmd_ibss "$set" && cmd_boot_from_recovery "$set" --uart-secs "$uart_secs" ); then
                     break
                 fi
+                if ramdisk_answers "$mode"; then break; fi
                 warn "Boot handoff failed or timed out."
                 if ! ask_yes_no "Start this DFU -> RP2350 -> Mac cycle over?" "Y"; then
                     return 1
@@ -1556,6 +1567,7 @@ cmd_guided_boot() {
             break
         fi
 
+        if ramdisk_answers "$mode"; then break; fi
         warn "Boot handoff failed or timed out."
         printf 'Tip: Check that the RP2350 LED turned solid green before moving the iPad back to the Mac.\n'
         if ! ask_yes_no "Start this DFU -> RP2350 -> Mac cycle over?" "Y"; then
