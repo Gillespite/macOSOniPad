@@ -53,6 +53,10 @@ def run_until_exit(sock: socket.socket, cmd: str) -> tuple[int, str]:
         if line.startswith("EXIT "):
             return int(line.split()[1]), "\n".join(lines)
         if line.startswith("ERR "):
+            # These two send EXIT after it. Left unread, it would answer the next command.
+            if cmd.startswith(("LSVOL", "RMVOL")) and line != "ERR unknown command":
+                lines.append(line)
+                continue
             return 1, line
         lines.append(line)
 
@@ -292,6 +296,27 @@ def list_apfs_volumes(sock: socket.socket) -> list[dict]:
         })
     vols.sort(key=lambda v: v["slice"])
     return vols
+
+
+def check_free_space(sock: socket.socket, tars: list[Path]) -> None:
+    """Stop before creating volumes if macOS does not fit. Every install adds new volumes."""
+    rc, out = run_until_exit(sock, "LSVOL")
+    m = re.search(r"^SPACE\t\d+\t(\d+)$", out, re.M)
+    if rc != 0 or not m:
+        print("  Note: could not read the free space on the iPad, continuing without this check.")
+        return
+    old = [v for v in list_apfs_volumes(sock) if v["is_macos_candidate"]]
+    free = int(m.group(1))
+    need = sum(t.stat().st_size for t in tars) + 2 * 1024**3
+    gb = 1000**3
+    print(f"  Free space on the iPad: {free / gb:.1f} GB, needed: about {need / gb:.1f} GB")
+    if old:
+        print("  Volumes of earlier installs (they are kept, this install adds new ones):")
+        for v in old:
+            print(f"    {v['dev']:12s}  {v['name'] or '<unnamed>':18s}  {v['used_bytes'] / gb:5.1f} GB")
+    if free < need:
+        hint = "Delete the earlier installs with ./start.sh delete-install, or free up" if old else "Free up"
+        raise SystemExit(f"Not enough free space on the iPad. {hint} space in iPadOS, then try again.")
 
 
 def clear_install_markers(repo: Path) -> None:
@@ -560,6 +585,8 @@ def main() -> None:
                 "(this is expected). Watch live transfer progress in this terminal window."
             )
             print("[1/5] Provisioning real-Mac APFS split volumes (Macintosh HD, Data, Preboot, VM)...")
+            if not (args.existing_sys and args.existing_data):
+                check_free_space(sock, [args.system_tar, args.data_tar, args.preboot_tar])
             sys_dev = args.existing_sys or create_apfs_volume(sock, "Macintosh HD")
             data_dev = args.existing_data or create_apfs_volume(sock, "Data")
             preboot_dev = args.existing_preboot or create_apfs_volume(sock, "Preboot")
