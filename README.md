@@ -20,7 +20,12 @@ If you run into issues or need help with setup, point [Codex](https://chatgpt.co
 
 ### Which iPad model does this support?
 
-As of right now, this project supports running macOS Golden Gate 27.3.1 on iPad Pro (A12Z). With a frontier coding agent and some patience, this project can be ported to any other iPad with A12, [A12X](https://github.com/nfzerox/macOSOniPad/pull/32), or A13 chip. If you've successfully ported macOS to another iPad, please [open a pull request](https://github.com/nfzerox/macOSOniPad/pulls). Contributions are welcome!
+As of right now, this project supports running macOS Golden Gate 27.3.1 on iPad Pro (A12Z), and experimentally on the 2018 iPad Pro (A12X). With a frontier coding agent and some patience, this project can be ported to any other iPad with A12 or A13 chip. If you've successfully ported macOS to another iPad, please [open a pull request](https://github.com/nfzerox/macOSOniPad/pulls). Contributions are welcome!
+
+The 2018 iPad Pro models (A12X) are experimental:
+- The boards are `j317`/`j318` (11-inch) and `j320`/`j321` (12.9-inch, 3rd generation), with an `x` at the end for 1 TB (`j320x`). A `j320` runs macOS, the others have only passed the offline checks.
+- They run the A12Z kernel, with the device tree, Wi-Fi, Bluetooth, and touch firmware of iPadOS 26.7.5.
+- iPadOS 27 lacks the driver of their speaker amplifiers, so the build links the one of iPadOS 26.7.5 into the kernel. If it causes a panic, set `MACOSONIPAD_SPEAKER_AMPS=0` in `source/config.env` and rebuild.
 
 ### How well do apps and peripherals work?
 
