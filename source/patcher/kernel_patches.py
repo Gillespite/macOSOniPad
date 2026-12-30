@@ -15486,8 +15486,8 @@ def _apply_all_kernel_patches_inner(
     patch_bsd_use_kernelmanagerd(fk)
     patch_bsd_desktop_limits(fk)
     patch_exec_argument_size(fk)
-    patch_vm_enable_swap(fk, use_vm_vol=not single_volume)
     if not restore_ramdisk:
+        patch_vm_enable_swap(fk, use_vm_vol=not single_volume)
         patch_memorystatus_desktop_swap(fk)
     patch_nosys_no_sigsys(fk, sc_map)
     patch_audit_and_csrctl_cave(
