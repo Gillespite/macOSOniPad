@@ -178,6 +178,9 @@ static void on_power_msg(void *refcon, io_service_t service, natural_t msg_type,
         break;
     case kIOMessageSystemWillPowerOn:
         g_in_sleep = false;
+        /* The timers go on during sleep. An overdue check would run now, before the cover event,
+         * and send an iPad that was just opened back to sleep. */
+        cover_check(COVER_RETRY_NS);
         g_last_wake_ts = now_ns();
         g_vol_up_down = false;
         g_vol_down_down = false;
