@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # stage-rootfs.sh - End-to-end offline stager for macOS on iPadOS hardware
-# with transplanted iPadOS AGXMetalA12/G9G12 GPU stack, BCM4378B1 Wi-Fi/BT
-# firmware, patched arm64e dyld_shared_cache, and native bring-up shims.
+# with transplanted iPadOS AGXMetalA12/G9G12 GPU stack, Wi-Fi/BT firmware
+# (A12Z: BCM4378B1, A12X: BCM4377B2), patched arm64e dyld_shared_cache, and
+# native bring-up shims.
 #
 #   sudo scripts/stage-rootfs.sh /Volumes/macOS-iPad [--skip-base-copy] [--no-sudo-check]
 #
@@ -183,6 +184,31 @@ cleanup() {
     rmdir "$MAC_MNT" "$IPAD_MNT" "$APP_MNT" "$SYSOS_MNT" "$ROSETTA_MNT" 2>/dev/null || true
 }
 trap cleanup EXIT
+
+# BOARD_FW: firmware directory of the board's own iPadOS release (from scripts/fetch-firmware.sh).
+# BOARD_FS: root of the files that iPadOS ships per board (Wi-Fi/Bluetooth firmware, audio tuning, camera
+# setup). For the A12Z boards that is the iPadOS file system mounted below. It has nothing for A12X, so
+# fetch-firmware.sh puts the files of an A12X board into BOARD_FW (BOARD_FS_OWN=1).
+eval "$("$PYTHON" - "$REPO" "${BOARD:-j417}" "$SCRATCH_DIR" <<'PY'
+import shlex, sys
+from pathlib import Path
+sys.path.insert(0, sys.argv[1])
+from patcher.boards import get_board, resolve_paths
+spec = get_board(sys.argv[2])
+paths = resolve_paths(spec, Path(sys.argv[3]))
+print(f"BOARD_FW={shlex.quote(str(paths['manifest_dir']))}")
+print(f"BOARD_DIR=J{spec.board[1:]}")  # j320x -> J320x, as iPadOS spells it
+print(f"BOARD_FS_OWN={int(paths['manifest_dir'] != paths['kernel_manifest_dir'])}")
+PY
+)"
+BOARD_FS="$IPAD_MNT"
+if [ "$BOARD_FS_OWN" -eq 1 ]; then
+    BOARD_FS="$BOARD_FW"
+    if [ ! -e "$BOARD_FS/.board-files-${BOARD}" ]; then
+        echo "Error: the iPadOS files of ${BOARD} are missing in $BOARD_FS (run scripts/fetch-firmware.sh)" >&2
+        exit 1
+    fi
+fi
 
 echo "[2/9] Mounting decrypted ${MB}, ${MB} AppOS+SystemOS+RosettaOS Cryptexes, and ${IB} FS DMGs read-only..."
 mkdir -p "$MAC_MNT" "$IPAD_MNT" "$APP_MNT" "$SYSOS_MNT" "$ROSETTA_MNT"
@@ -677,8 +703,8 @@ extract_and_retag "/System/Library/Extensions/AGXGPURawCounterBundleG9G12.bundle
 cp "$TARGET/System/Library/Extensions/AGXGPURawCounterBundleG9G12.bundle/AGXGPURawCounterBundleG9G12" "$RETAG_CACHE/AGXGPURawCounterBundleG9G12"
 
 # 6d. H10ISP camera stack (H10ISP.mediacapture, H10ISPServices.framework, applecamerad.ipad)
-#     and retagged BuiltinAudioPlugin.driver + J417 media configs
-echo "[6d] Staging H10ISP camera stack, BuiltinAudioPlugin.driver, and J417 media configs..."
+#     and retagged BuiltinAudioPlugin.driver + the media configs of the board
+echo "[6d] Staging H10ISP camera stack, BuiltinAudioPlugin.driver, and ${BOARD:-j417} media configs..."
 extract_and_retag "/System/Library/MediaCapture/H10ISP.mediacapture" \
                   "H10ISP.mediacapture" \
                   "$TARGET/System/Library/MediaCapture/H10ISP.mediacapture" \
@@ -736,6 +762,7 @@ fi
 "$PYTHON" "$REPO/tools/patch_media_configs.py" \
     --target "$TARGET" \
     --ipad-root "$IPAD_MNT" \
+    --board-root "$BOARD_FS" \
     --transplanted-dir "$TRANSPLANTED_DIR" \
     --board "${BOARD:-j417}"
 
@@ -1021,8 +1048,8 @@ if [ -f "$TARGET/usr/libexec/hidd" ]; then
     rm -f "$HIDD_ENT"
 fi
 
-# --- Transplant iPadOS BCM4378B1 DriverKit-AppleBCMWLAN.dext, Wi-Fi & Bluetooth firmware ---
-echo "[7/9] Transplanting ${IB} BCM4378B1 DriverKit-AppleBCMWLAN.dext, Wi-Fi & Bluetooth firmware..."
+# --- Transplant iPadOS DriverKit-AppleBCMWLAN.dext, Wi-Fi & Bluetooth firmware ---
+echo "[7/9] Transplanting ${IB} DriverKit-AppleBCMWLAN.dext, Wi-Fi & Bluetooth firmware..."
 IPAD_WLAN_DEXT="$IPAD_MNT/System/Library/DriverExtensions/com.apple.DriverKit-AppleBCMWLAN.dext"
 MAC_WLAN_DEXT="$TARGET/System/Library/DriverExtensions/com.apple.DriverKit-AppleBCMWLAN.dext"
 
@@ -1126,6 +1153,23 @@ if [ -d "$IPAD_MNT/System/Library/Audio/Tunings" ]; then
             rsync -aH "$IPAD_MNT/System/Library/Audio/Tunings/$bd/" "$TARGET/System/Library/Audio/Tunings/$bd/"
         fi
     done
+fi
+# A12X: the transplanted dext drives the BCM4377B2 of these boards too, but the A12Z file system has
+# neither the firmware for it nor the tuning of the board. The dext only accepts files whose relative
+# path and checksum it knows, so the directory names must stay as they are.
+if [ "$BOARD_FS_OWN" -eq 1 ]; then
+    echo "  [*] Adding the ${BOARD} Wi-Fi/Bluetooth firmware and audio tuning from $BOARD_FS..."
+    BOARD_WLAN_DEXT="$BOARD_FS/System/Library/DriverExtensions/com.apple.DriverKit-AppleBCMWLAN.dext"
+    rsync -aH "$BOARD_WLAN_DEXT/Firmware" "$BOARD_WLAN_DEXT/PlatformConfig" "$MAC_WLAN_DEXT/"
+    rsync -aH "$BOARD_WLAN_DEXT/Firmware/" "$BOARD_WLAN_DEXT/PlatformConfig/iOS/" "$TARGET/usr/share/firmware/wifi/"
+    rsync -aH "$BOARD_FS/usr/share/firmware/bluetooth/" "$TARGET/usr/share/firmware/bluetooth/"
+    for _tun in Library/Audio/Tunings System/Library/Audio/Tunings; do
+        mkdir -p "$TARGET/$_tun"
+        rsync -aH "$BOARD_FS/$_tun/$BOARD_DIR" "$TARGET/$_tun/"
+        maybe_chown -R root:wheel "$TARGET/$_tun/$BOARD_DIR"
+    done
+    # They belong to the user who ran fetch-firmware.sh
+    maybe_chown -R root:wheel "$MAC_WLAN_DEXT" "$TARGET/usr/share/firmware/wifi" "$TARGET/usr/share/firmware/bluetooth"
 fi
 # Native macOS Sandbox.kext blocks coreaudiod from reading /Library/Audio/Tunings (referenced by
 # iPadOS J417 VAD propstrips); permit it in com.apple.audio.coreaudiod.sb so MacAudio speakers/mic work.
@@ -1697,6 +1741,49 @@ chmod 644 "$BTM_LD_DIR/com.macosonipad.audio.plist"
 
 # Stage H10ISP camera daemons (retagged iPadOS applecamerad + multi-camera CMIO extension shim)
 if [ -f "$TARGET/usr/local/bin/applecamerad.ipad" ]; then
+    # The TrueDepth sensors only start with patches signed for this very iPad. macOS has no copy of them, iPadOS
+    # keeps them on its Preboot volume. applecamerad reads them once, when it first runs after a boot.
+    cat > "$TARGET/usr/local/libexec/macosonipad-applecamerad.sh" <<'APPLECAMERAD_SH'
+#!/bin/sh
+# Copy the TrueDepth sensor patches from the iPadOS Preboot volume, then become applecamerad.
+# Without them the front camera has no picture; everything else still works, so no step here may be fatal.
+OUT=/private/var/tmp/usr   # applecamerad looks here first
+FW=standalone/firmware
+
+copy_patches() {   # copy_patches <mounted Preboot volume>
+    src="$1/$(/bin/cat "$1/active" 2>/dev/null)/usr/$FW"
+    [ -s "$src/Yonkers/YonkersPatch.DAT" ] || [ -s "$src/Savage/SavagePatch.DAT" ] || return 1
+    /bin/rm -rf "$OUT"
+    /bin/mkdir "$OUT" || return 1
+    for sensor in Yonkers Savage; do
+        /bin/mkdir -p "$OUT/$FW/$sensor"
+        /bin/cp "$src/$sensor/${sensor}Patch.DAT" "$OUT/$FW/$sensor/" &&
+            /usr/bin/logger "macosonipad-applecamerad: copied ${sensor}Patch.DAT from $2"
+    done
+}
+
+# Our own Preboot volume has the same role. Never touch it, and do nothing before the system has mounted it.
+ours=$(/sbin/mount | /usr/bin/awk '$3 == "/System/Volumes/Preboot" { sub("/dev/", "", $1); print $1 }')
+if [ -n "$ours" ]; then
+    for disk in $(/usr/sbin/ioreg -r -d 1 -c AppleAPFSVolume -l -w0 | /usr/bin/awk '
+            /\+-o /                 { if (preboot && bsd) print bsd; preboot = 0; bsd = "" }
+            /"BSD Name" = /         { split($0, part, "\""); bsd = part[4] }
+            /"Role" = .*"Preboot"/  { preboot = 1 }
+            END                     { if (preboot && bsd) print bsd }'); do
+        [ "$disk" = "$ours" ] && continue
+        mnt=$(/usr/bin/mktemp -d /private/var/run/ipados-preboot.XXXXXX) || break
+        if /sbin/mount_apfs -o rdonly,nobrowse,nosuid,nodev,noexec "/dev/$disk" "$mnt"; then
+            copy_patches "$mnt" "$disk"
+            /sbin/umount -f "$mnt"   # read-only and only used here; without -f it takes 10 s
+        fi
+        /bin/rmdir "$mnt"
+    done
+fi
+
+exec /usr/local/bin/applecamerad.ipad
+APPLECAMERAD_SH
+    maybe_chown root:wheel "$TARGET/usr/local/libexec/macosonipad-applecamerad.sh"
+    chmod 755 "$TARGET/usr/local/libexec/macosonipad-applecamerad.sh"
     cat > "$BTM_LD_DIR/com.macosonipad.applecamerad.plist" <<'PLIST'
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -1706,7 +1793,7 @@ if [ -f "$TARGET/usr/local/bin/applecamerad.ipad" ]; then
     <string>com.macosonipad.applecamerad</string>
     <key>ProgramArguments</key>
     <array>
-        <string>/usr/local/bin/applecamerad.ipad</string>
+        <string>/usr/local/libexec/macosonipad-applecamerad.sh</string>
     </array>
     <key>RunAtLoad</key>
     <true/>
@@ -2115,7 +2202,7 @@ if [ -f "${APTICKET:-}" ]; then
     ln -sfn /usr/standalone/firmware "$ISCPREBOOT_BOOT/firmware"
     MT_IM4P=""
     for _mt_tag in "${BOARD:-j417}" "${IBOOT_TAG:-j417}"; do
-        MT_IM4P="$(find "$SCRATCH_DIR/fw/ipad_${IB}" \
+        MT_IM4P="$(find "$BOARD_FW" \
             -iname "${_mt_tag}_Multitouch.im4p" ! -name '._*' -size +100k 2>/dev/null | head -n 1 || true)"
         [ -n "$MT_IM4P" ] && break
     done
@@ -2266,6 +2353,23 @@ for _hp in \
 done
 
 echo "[9/9] Verifying staged artifacts on $TARGET (zero DYLD_INSERT_LIBRARIES)..."
+if [ "$BOARD_FS_OWN" -eq 1 ]; then
+    for check in "$BOARD_WLAN_DEXT/Firmware"/C-*; do
+        _rev="$(basename "$check")"
+        for _fw in "$MAC_WLAN_DEXT/Firmware" "$TARGET/usr/share/firmware/wifi"; do
+            diff -rq "$check" "$_fw/$_rev" >&2 || {
+                echo "Verification failed: Wi-Fi firmware $_rev of ${BOARD} is missing in $_fw" >&2
+                exit 1
+            }
+        done
+    done
+    for check in "$TARGET/usr/share/firmware/bluetooth"/BCM4377* \
+        "$TARGET/Library/Audio/Tunings/$BOARD_DIR/AU" \
+        "$TARGET/System/Library/Audio/Tunings/$BOARD_DIR/VAD"/*_speaker_general_mac.dspg \
+        "$TARGET/System/Library/PrivateFrameworks/CMCapture.framework/Versions/A/Resources/$BOARD_DIR/CameraSetup.plist"; do
+        [ -e "$check" ] || { echo "Verification failed: missing $check" >&2; exit 1; }
+    done
+fi
 for check in \
     "$TARGET/sbin/launchd" \
     "$TARGET/usr/local/libexec/absentd" \

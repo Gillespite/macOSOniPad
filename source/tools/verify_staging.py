@@ -21,6 +21,7 @@ import os
 import plistlib
 import re
 import stat
+import subprocess
 import sys
 import tempfile
 from pathlib import Path
@@ -360,6 +361,33 @@ def verify_stage_rootfs_invariants() -> None:
         "Keyboard.entitlements must grant com.apple.private.tcc.allow for Accessibility/ListenEvent/PostEvent"
     )
 
+    # Verify com.macosonipad.applecamerad starts through the script that fetches the TrueDepth sensor patches from
+    # iPadOS (else no front camera), that the script only reads iPadOS and always ends in applecamerad
+    m_cam = re.search(
+        r'cat > "\$BTM_LD_DIR/com\.macosonipad\.applecamerad\.plist" <<\'PLIST\'\n(.*?)\nPLIST',
+        sr,
+        re.S,
+    )
+    assert m_cam, "Could not locate com.macosonipad.applecamerad.plist heredoc in stage-rootfs.sh"
+    cam_plist = plistlib.loads(m_cam.group(1).encode("utf-8"))
+    cam_script = "/usr/local/libexec/macosonipad-applecamerad.sh"
+    assert cam_plist.get("ProgramArguments") == [cam_script], (
+        f"Unexpected com.macosonipad.applecamerad ProgramArguments: {cam_plist.get('ProgramArguments')}"
+    )
+    m_cs = re.search(
+        r'cat > "\$TARGET' + re.escape(cam_script) + r'" <<\'APPLECAMERAD_SH\'\n(.*?)\nAPPLECAMERAD_SH',
+        sr,
+        re.S,
+    )
+    assert m_cs, f"Could not locate the {cam_script} heredoc in stage-rootfs.sh"
+    cam_sh = m_cs.group(1)
+    assert cam_sh.splitlines()[-1] == "exec /usr/local/bin/applecamerad.ipad", (
+        f"{cam_script} must end by becoming applecamerad"
+    )
+    mounts = re.findall(r"mount_apfs .*", cam_sh)
+    assert mounts and all("-o rdonly," in m for m in mounts), f"{cam_script} must mount iPadOS volumes read-only"
+    subprocess.run(["/bin/sh", "-n"], input=cam_sh, text=True, check=True)
+
     # Verify transplanted BTLEServer rewrites MediaExperience to libbtleserver_stub.dylib (AVSystemController symbols)
     assert (
         '/System/Library/PrivateFrameworks/MediaExperience.framework/MediaExperience=/usr/local/lib/libbtleserver_stub.dylib'
@@ -417,6 +445,30 @@ def verify_media_dspg_transforms() -> None:
         assert token in spk_out, f"Missing expected speaker DSPG token: {token!r}"
     assert "inTelemetry" not in spk_out, "Dangling inTelemetry reference in generated speaker DSPG"
 
+    # A12X graphs (J317/J320): the telemetry goes to a protection box for the woofers only, a join box feeds
+    # the output, there is no loudness normalizer, and the file does not end in a newline
+    a12x_fixture = spk_fixture
+    for old, new in (
+        (
+            "( AUSpeakerProtectionV3 1 ) inputTelemetryFormatFixedChannelCount16",
+            "( AUSpeakerProtectionV3_LF 1 ) inputTelemetryFormatFixedChannelCount8",
+        ),
+        ("wire ( AUSpeakerProtectionV3 0 ) ( out 0 )", "wire ( PreOutJoinBox 0 ) ( out 0 )"),
+        ("wireGraphProperty byvl (AULoudnessNormalizer 21 0 0)\n", "wireGraphParam veqg (AUVariableEQV2 5 0 0)"),
+    ):
+        assert old in a12x_fixture
+        a12x_fixture = a12x_fixture.replace(old, new)
+    a12x_out = _generate_speaker_dspg(a12x_fixture)
+    for token in (
+        "\nwire ( telemetry 0 ) ( AUSpeakerProtectionV3_LF 1 ) inputTelemetryFormatFixedChannelCount8Interleaved\n",
+        "\nwire ( PreOutJoinBox 0 ) ( Ramp 0 ) outputFormatFixedChannelCount8\n",
+        "\nwire ( Ramp 0 ) ( out 0 ) outputFormatFixedChannelCount8\n",
+        "\nwireGraphParam veqg (AUVariableEQV2 5 0 0)\n",
+        "\nwireGraphParam mvol (Gain 0 0 0)\n",
+    ):
+        assert token in a12x_out, f"Missing expected A12X speaker DSPG token: {token!r}"
+    assert "inTelemetry" not in a12x_out, "Dangling inTelemetry reference in generated A12X speaker DSPG"
+
     mic_fixture = (
         "box AUChannelSelector (aufx clsl appl) 1 1\n"
         "box AUAGCV2 (aufx agc2 appl) 1 1\n"
@@ -436,7 +488,10 @@ def verify_media_dspg_transforms() -> None:
     assert "AUAGCV2" not in mic_out, "AUAGCV2 must be removed from mic DSPG"
     assert "box dead0 dead 1 0" in mic_out and "box Gain dbgn 1 1" in mic_out
     assert "wireGraphParam mvol (Gain 0 0 0)" in mic_out
-    print("  [OK] patch_media_configs.py speaker (balance/ramp/telemetry) & mic DSPG transforms verified")
+    # On A12X the box after the dropped AUAGCV2 is AUMeisterStueck
+    a12x_mic = _generate_mic_dspg(mic_fixture.replace("AUToneMeister", "AUMeisterStueck"))
+    assert "wire (AUVariableEQV2 0) (AUMeisterStueck 0) outputFormatFixedChannelCount1\n" in a12x_mic
+    print("  [OK] patch_media_configs.py speaker (balance/ramp/telemetry) & mic DSPG transforms verified (A12Z, A12X)")
 
 
 def verify_devicetree_parity() -> None:
@@ -561,7 +616,6 @@ def verify_export_trie_and_bootset_invariants() -> None:
 def verify_scripts_and_copy_invariants() -> None:
     """Verify shell/Python script syntax, calm user-facing copy, and built bundle signatures."""
     import py_compile
-    import subprocess
 
     repo_root = SOURCE_DIR.parent
     shell_scripts = [repo_root / "start.sh", SOURCE_DIR / "run.sh"]
