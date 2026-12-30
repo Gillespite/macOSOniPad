@@ -267,6 +267,20 @@ def verify_stage_rootfs_invariants() -> None:
     )
     assert te_plist.get("KeepAlive") is True, "com.macosonipad.touch-enable must set KeepAlive=true"
 
+    # Verify com.macosonipad.vm-donate turns page donation off at startup (else the memory compactor stops, with 4 GB
+    # of RAM after about an hour)
+    m_vd = re.search(
+        r'cat > "\$BTM_LD_DIR/com\.macosonipad\.vm-donate\.plist" <<\'PLIST\'\n(.*?)\nPLIST',
+        sr,
+        re.S,
+    )
+    assert m_vd, "Could not locate com.macosonipad.vm-donate.plist heredoc in stage-rootfs.sh"
+    vd_plist = plistlib.loads(m_vd.group(1).encode("utf-8"))
+    assert vd_plist.get("ProgramArguments") == ["/usr/sbin/sysctl", "vm.vm_page_donate_mode=0"], (
+        f"Unexpected com.macosonipad.vm-donate ProgramArguments: {vd_plist.get('ProgramArguments')}"
+    )
+    assert vd_plist.get("RunAtLoad") is True, "com.macosonipad.vm-donate must set RunAtLoad=true"
+
     # Verify com.macosonipad.ipad-rotated and native RotationLock --seed (zero Python/CLT dependency)
     m_rot = re.search(
         r'cat > "\$BTM_LD_DIR/com\.macosonipad\.ipad-rotated\.plist" <<\'PLIST\'\n(.*?)\nPLIST',
@@ -399,8 +413,9 @@ def verify_devicetree_parity() -> None:
 
     sys.path.insert(0, str(SOURCE_DIR))
     from patcher.config import get_scratch_dir
-    from patcher.devicetree_patch import parse_adt, patch_devicetree_for_macos
+    from patcher.devicetree_patch import max_vnodes, parse_adt, patch_devicetree_for_macos
 
+    assert (max_vnodes("iPad8,9"), max_vnodes("iPad8,5")) == (131072, 66560), "kern.maxvnodes: 6 GB, 4 GB"
     scratch = get_scratch_dir(SOURCE_DIR)
     candidates = [
         scratch / "fw/dec/ipad_24C101/DeviceTree.j417ap.bin",
