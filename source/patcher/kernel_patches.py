@@ -15554,6 +15554,10 @@ def _apply_all_kernel_patches_inner(
             f"(text_used={kp_res['text_used']:#x}, exec_used={kp_res['exec_used']:#x}, "
             f"data_grow={kp_res['data_grow']:#x}, fixups={kp_ver['fixups_verified']})"
         )
+    else:
+        from .kextport import drop_cave_hosts
+
+        drop_cave_hosts(fk)
 
     sr_info = hotreload_meta.get("softreboot", {})
     if sr_info.get("enabled") and sr_info.get("kc_size_slot_va"):
