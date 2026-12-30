@@ -12,6 +12,9 @@ set -euo pipefail
 
 REPO="$(cd "$(dirname "$0")/.." && pwd)"
 [ -f "$REPO/config.env" ] && source "$REPO/config.env" || source "$REPO/config.env.example"
+# RestoreRamDisk runs native iPadOS userland and only needs stock iPadOS USB/APFS drivers;
+# inheriting MACOSONIPAD_KEXTPORT=1 injects macOS KDK kexts that can break USB restore-mode enumeration.
+export MACOSONIPAD_KEXTPORT="${MACOSONIPAD_RAMDISK_KEXTPORT:-0}"
 
 IB="${IPAD_BUILD:?IPAD_BUILD unset}"
 NAME="${1:-${RAMDISK_NAME:-ramdisk${IPAD_VERSION:-27.3.1}-${BOARD}}}"
