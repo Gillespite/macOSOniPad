@@ -2548,6 +2548,148 @@ def patch_vm_47bit_va(fk: FilesetKernel) -> bool:
     return True
 
 
+def _install_fdesc_cave(
+    fk: FilesetKernel,
+    syms: dict[str, int],
+    cave_dir: Path,
+    dev_root_ptr_va: int,
+    devfs_mutex_va: int,
+    uu_dupfd_off: int,
+) -> int:
+    """Build fdesc_cave.c (/dev/fd as on macOS) and connect it to devfs. Returns the address of cave_fdesc_init().
+
+    Six functions in the operation table of devfs folders are replaced in the static list from which the kernel fills
+    the table when it starts (devfs_vnodeop_entries), so nothing has to be changed in the running kernel.
+    """
+    # The cave uses these fields directly. Stop here if a new kernel has them somewhere else.
+    for name, insn, what in (
+        ("_vnode_vtype", 0x3941C400, "ldrb w0, [x0, #0x71]"),
+        ("_vnode_tag", 0x7940E400, "ldrh w0, [x0, #0x72]"),
+        ("_vnode_fsnode", 0xF9407000, "ldr x0, [x0, #0xe0]"),
+    ):
+        if fk.read_u32(syms[name]) != insn:
+            raise LookupError(f"{name} is not '{what}': struct vnode has changed")
+    findname = [fk.read_u32(syms["_dev_findname"] + off) for off in range(0, 0xA0, 4)]
+    if not any(
+        (a & 0xFFFFFFE0) == 0xF9404C00 and (b & 0xFFFFFFE0) == (0xF9405000 | ((a & 0x1F) << 5))
+        for a, b in zip(findname, findname[1:])  # ldr xN, [x0, #0x98] (parent); ldr xM, [xN, #0xa0] (myname)
+    ):
+        raise LookupError("dev_findname does not read Dir.parent/Dir.myname at +0x98/+0xa0: struct devnode has changed")
+    kseg = fk.entries["com.apple.kernel"].segments["__TEXT_EXEC"]
+    kfoff = fk.va_to_off(kseg.vmaddr)
+    fd_reads = 0  # mac_vnode_label_associate_fdesc: ldr w8, [x1, #0x1c] (fd_fd); cmn w8, #1
+    pos = fk.buf.find(struct.pack("<II", 0xB9401C28, 0x3100051F), kfoff, kfoff + kseg.filesize)
+    while pos != -1:
+        fd_reads += pos % 4 == 0
+        pos = fk.buf.find(struct.pack("<II", 0xB9401C28, 0x3100051F), pos + 4, kfoff + kseg.filesize)
+    if not fd_reads:
+        raise LookupError("mac_vnode_label_associate_fdesc does not read the descriptor number at +0x1c")
+
+    nfiles_off = None
+    for off in range(0, 0x100, 4):
+        w0, w1 = fk.read_u32(syms["_fp_lookup"] + off), fk.read_u32(syms["_fp_lookup"] + off + 4)
+        # ldr wN, [x0, #fd_nfiles]; cmp wM, wN
+        if (w0 & 0xFFC003E0) == 0xB9400000 and (w1 & 0xFFFFFC1F) == (0x6B00001F | ((w0 & 0x1F) << 16)):
+            nfiles_off = ((w0 >> 10) & 0xFFF) * 4
+            break
+    if nfiles_off is None:
+        raise LookupError("Could not extract the offset of fd_nfiles from fp_lookup")
+
+    src = cave_dir / "fdesc_cave.c"
+    code_budget = 0x1000
+    data_budget = 0x10
+    bb = fk.entries.get("com.apple.driver.AppleConvergedIPCBBControl")
+    if bb is not None and "__TEXT_EXEC" in bb.segments:
+        # Place at +0x15000 of zero-rdep AppleConvergedIPCBBControl (behind arm64_emu_fhm_cave)
+        # and register in _allocated_caves so kextport skips these pages cleanly.
+        code_va = (bb.segments["__TEXT_EXEC"].vmaddr + 0x15000 + 15) & ~15
+        fk._allocated_caves.append((code_va, code_va + code_budget))
+        expected_zero = False
+    else:
+        code_va = fk.allocate_exec_cave(code_budget, align=16, near_va=syms["_devfs_lookup"])
+        expected_zero = True
+    data_va = fk.allocate_data_cave(data_budget, align=16)
+    same_name = (
+        "devfs_lookup devfs_readdir devfs_vnop_remove devfs_rmdir devfs_rename devfs_link vn_default_error nullop "
+        "dev_add_entry devfs_propogate lck_mtx_lock lck_mtx_unlock current_proc vfs_context_proc fp_lookup fp_drop "
+        "vnode_create_internal vnode_mount vnode_recycle vnode_setneedinactive vnode_getfromfd vnode_getwithref "
+        "vnode_put vnode_authorize vnode_getattr pipe_stat soo_stat uiomove uio_resid uio_offset uio_setoffset"
+    ).split()
+    described = "open close access getattr setattr fsync inactive reclaim pathconf".split()
+    code, cave, bss = compile_cave(
+        src,
+        code_va=code_va,
+        data_va=data_va,
+        externals={
+            **{n: syms["_" + n] for n in same_name},
+            **{f"k_desc_{n}": syms[f"_vnop_{n}_desc"] for n in described},
+            "k_kalloc_data": syms["_kalloc_data"],
+            "k_kfree_data": syms["_kfree_data"],
+            "memset": syms["_memset"],
+            "k_dev_root_ptr": dev_root_ptr_va,
+            "k_devfs_mutex": devfs_mutex_va,
+        },
+        defines={"UU_DUPFD_OFF": f"{uu_dupfd_off:#x}u", "P_FD_NFILES_OFF": f"{nfiles_off:#x}u"},
+    )
+    if len(code) > code_budget or bss > data_budget:
+        raise RuntimeError(
+            f"fdesc_cave exceeded budget: code={len(code):#x}/{code_budget:#x}, bss={bss:#x}/{data_budget:#x}"
+        )
+
+    # devfs_vnodeop_entries[] = { { &vnop_default_desc, vn_default_error }, { &vnop_lookup_desc, devfs_lookup }, ... }
+    def target(q: int) -> int:
+        return fk.base_va + (q & 0x3FFFFFFF)
+
+    tables = []
+    needle = struct.pack("<I", syms["_devfs_lookup"] - fk.base_va)
+    for seg in fk.entries["com.apple.kernel"].segments.values():
+        if not seg.name.startswith("__DATA") or not seg.filesize:
+            continue
+        lo = seg.fileoff
+        pos = fk.buf.find(needle, lo, lo + seg.filesize)
+        while pos != -1:
+            if (pos - lo) % 8 == 0 and struct.unpack_from("<I", fk.buf, pos + 4)[0] & 0x8000FFFF == 0x8000307A:
+                tables.append(seg.vmaddr + (pos - lo) - 0x18)
+            pos = fk.buf.find(needle, pos + 4, lo + seg.filesize)
+    if len(tables) != 1:
+        raise LookupError(f"Expected one devfs_vnodeop_entries list, found {len(tables)}")
+    slots: dict[tuple[int, int], int] = {}
+    va = tables[0]
+    while fk.read_u64(va) and len(slots) < 80:
+        slots[(target(fk.read_u64(va)), target(fk.read_u64(va + 8)))] = va + 8
+        va += 16
+    if (syms["_vnop_default_desc"], syms["_vn_default_error"]) not in slots:
+        raise LookupError("devfs_vnodeop_entries does not begin with vnop_default_desc")
+
+    fk.patch_bytes(
+        "cave.fdesc_code",
+        code_va,
+        code,
+        expected=(b"\x00" * len(code)) if expected_zero else None,
+        note=f"Compiled {src.name} ({len(code)} B code @ {code_va:#x}, {bss} B bss @ {data_va:#x})",
+    )
+    for op, orig, repl in (
+        ("lookup", "_devfs_lookup", "cave_devfs_lookup"),
+        ("readdir", "_devfs_readdir", "cave_devfs_readdir"),
+        ("remove", "_devfs_vnop_remove", "cave_devfs_remove"),
+        ("rmdir", "_devfs_rmdir", "cave_devfs_rmdir"),
+        ("rename", "_devfs_rename", "cave_devfs_rename"),
+        ("link", "_devfs_link", "cave_devfs_link"),
+    ):
+        slot = slots.get((syms[f"_vnop_{op}_desc"], syms[orig]))
+        if slot is None:
+            raise LookupError(f"devfs_vnodeop_entries has no {op} entry with {orig}")
+        old = fk.read_u64(slot)
+        fk.patch_bytes(
+            f"bsd.devfs_{op}",
+            slot,
+            struct.pack("<Q", (old & ~0x3FFFFFFF) | (cave[repl] - fk.base_va)),
+            expected=struct.pack("<Q", old),
+            note=f"devfs {op}: {repl} for /dev/fd, then {orig[1:]}",
+        )
+    return cave["cave_fdesc_init"]
+
+
 def patch_rosetta(fk: FilesetKernel, cave_dir: Path) -> None:
     """Install Rosetta 2 (x86_64) kernel exec & runtime support on top of 47-bit user VA.
 
@@ -3348,6 +3490,8 @@ def patch_rosetta(fk: FilesetKernel, cave_dir: Path) -> None:
         raise LookupError(f"Could not locate bl _mach_vm_remap_new in MIG #4821 ({xmvr21_va:#x})")
     mvr21_bl_va, mvr21_fn_va = mvr21_hit
 
+    fdesc_init_va = _install_fdesc_cave(fk, syms, cave_dir, dev_root_ptr_va, devfs_mutex_va, uu_dupfd_off)
+
     ro_code, ro_syms, ro_bss = compile_cave(
         cave_src,
         code_va=code_va,
@@ -3371,6 +3515,10 @@ def patch_rosetta(fk: FilesetKernel, cave_dir: Path) -> None:
             "vnode_ref_ext": syms["_vnode_ref_ext"],
             "vnode_lookup": syms["_vnode_lookup"],
             "vnode_put": syms["_vnode_put"],
+            "vnode_isreg": syms["_vnode_isreg"],
+            "vnode_mount": syms["_vnode_mount"],
+            "vfs_flags": syms["_vfs_flags"],
+            "vfs_context_current": syms["_vfs_context_current"],
             "vn_rdwr_64": syms["_vn_rdwr_64"],
             "kauth_cred_get": syms["_kauth_cred_get"],
             "fp_getfvp": syms["_fp_getfvp"],
@@ -3387,11 +3535,8 @@ def patch_rosetta(fk: FilesetKernel, cave_dir: Path) -> None:
             "mach_vm_remap_new_orig": mvr21_fn_va,
             "vm_map_switch_with_sec_override": syms["_vm_map_switch_with_sec_override"],
             "vm_map_switch_back": syms["_vm_map_switch_back"],
-            "cdevsw_add": syms["_cdevsw_add"],
-            "devfs_make_node": syms["_devfs_make_node"],
             "cave_auditsdev_init": getattr(fk, "_auditsdev_init_va", syms["_nulldev"]),
-            "dev_add_entry": syms["_dev_add_entry"],
-            "devfs_propogate": syms["_devfs_propogate"],
+            "cave_fdesc_init": fdesc_init_va,
             "current_thread": syms["_current_thread"],
             "orig_mmap": syms["_mmap"],
             "orig_mprotect": syms["_mprotect"],
@@ -3426,11 +3571,7 @@ def patch_rosetta(fk: FilesetKernel, cave_dir: Path) -> None:
             "k_sysctl_hw_children": syms["_sysctl__hw_children"],
             "k_sysctl_hw_opt_children": syms["_sysctl__hw_optional_children"],
             "k_max_mem": syms["_max_mem"],
-            "k_random_cdevsw": syms["_random_cdevsw"],
-            "k_dev_root_ptr": dev_root_ptr_va,
-            "k_devfs_mutex": devfs_mutex_va,
-            "k_cave_base_sym": code_va,
-            "k_uu_dupfd_off_sym": code_va + uu_dupfd_off,
+            "ml_grade_binary": ml_grade_va,
             "ml_grade_binary_resume": ml_grade_va + 4,
             "exec_imgact_cputype_resume": em_cpu_va + 4,
             "load_unixthread_arm_resume": lu_cmp1_va + 4,
@@ -3484,6 +3625,19 @@ def patch_rosetta(fk: FilesetKernel, cave_dir: Path) -> None:
         fk.encode_b(ml_grade_va, ro_syms["cave_ml_grade_binary"]),
         expected_insn=0x52800188,
         note="Accept CPU_TYPE_X86_64 in _ml_grade_binary (grade 1 natively, grade 100 when parent is translated)",
+    )
+    grade_calls = [
+        va for va in range(em_va, em_va + 0x400, 4)
+        if fk.read_u32(va) == fk.encode_b(va, ml_grade_va, link=True)
+    ]
+    if len(grade_calls) != 1:
+        raise LookupError(f"Expected 1 call of _ml_grade_binary in _exec_mach_imgact, got {len(grade_calls)}")
+    fk.patch_u32(
+        "rosetta.exec_needs_rosetta",
+        grade_calls[0],
+        fk.encode_b(grade_calls[0], ro_syms["cave_exec_grade_binary"], link=True),
+        expected_insn=fk.encode_b(grade_calls[0], ml_grade_va, link=True),
+        note="_exec_mach_imgact: refuse Intel programs with EBADARCH while Rosetta is not installed",
     )
     fk.patch_u32(
         "rosetta.fatfile_getarch_match",
@@ -12896,7 +13050,7 @@ def patch_vfs_firmlinks(fk: FilesetKernel, cave_dir: Path) -> None:
         )
 
     # 4. Locate `_build_path_with_parent` start (`mov x28, x25; ldrb w8, [x28, #0x54]`)
-    #    and step (`mov x28, x16; tbz w19, #1, ...`)
+    #    and step (`mov x28, x16; tbz w19, #1, ...`; the hook goes to the tbz, which every parent passes)
     bp_va = syms["_build_path_with_parent"]
     bp_start_va = None
     bp_step_va = None
@@ -12906,13 +13060,14 @@ def patch_vfs_firmlinks(fk: FilesetKernel, cave_dir: Path) -> None:
         w1 = fk.read_u32(va + 4)
         if w0 == 0xAA1903FC and w1 == 0x39415388 and bp_start_va is None:  # mov x28, x25; ldrb w8, [x28, #0x54]
             bp_start_va = va
-        if w0 == 0xAA1003FC and bp_step_va is None:  # mov x28, x16; ...; tbz w19, #1
-            if any((fk.read_u32(va + d) & 0xFFF8001F) == 0x36080013 for d in (4, 8, 12)):
-                bp_step_va = va
+        if w0 == 0xAA1003FC and (w1 & 0xFFF8001F) == 0x36080013 and bp_step_va is None:
+            bp_step_va = va + 4
     if bp_start_va is None or bp_step_va is None:
         raise LookupError(
             f"Could not locate _build_path_with_parent hooks (start={bp_start_va}, step={bp_step_va})"
         )
+    bp_step_insn = fk.read_u32(bp_step_va)
+    bp_step_nocheck_va = bp_step_va + ((((bp_step_insn >> 5) & 0x3FFF) ^ 0x2000) - 0x2000) * 4
 
     # 5. Locate `AppleAPFSVolume` in-memory Role & VolGroupUUID publishing hooks in apfs.kext:
     #    - `add x0, x8, #0x3f0` (0x910fc100) immediately before `"VolGroupUUID"` property publish
@@ -12987,6 +13142,22 @@ def patch_vfs_firmlinks(fk: FilesetKernel, cave_dir: Path) -> None:
     if vget_with_fsid_va is None:
         raise LookupError("Could not locate vget_with_fsid via _mount_lookupby_volfsid")
 
+    # The path buffer: _nameidone gives its heap and the places in struct nameidata
+    nd_va = syms["_nameidone"]
+    nd = [fk.read_u32(nd_va + 4 * i) for i in range(11)]
+    if (
+        nd[0] != 0xB9415C08  # ldr w8, [x0, #0x15c]       cn_flags
+        or nd[1] != 0x37500048  # tbnz w8, #10            HASBUF
+        or nd[3] != 0xF940B801  # ldr x1, [x0, #0x170]    cn_pnbuf
+        or nd[7] != 0xB9817802  # ldrsw x2, [x0, #0x178]  cn_pnlen
+        or (nd[8] & 0x9F00001F) != 0x90000000  # adrp x0, _KHEAP_VFS_NAMEI
+        or (nd[9] & 0xFFC003FF) != 0x91000000  # add x0, x0, #...
+        or nd[10] != fk.encode_b(nd_va + 40, syms["_kfree_ext"])
+    ):
+        raise LookupError(f"Unexpected _nameidone at {nd_va:#x}: {[hex(w) for w in nd]}")
+    pages = ((nd[8] >> 5) & 0x7FFFF) << 2 | ((nd[8] >> 29) & 3)
+    namei_heap_va = ((nd_va + 32) & ~0xFFF) + (((pages ^ 0x100000) - 0x100000) << 12) + ((nd[9] >> 10) & 0xFFF)
+
     # Allocate exec + data caves in com.apple.kernel and compile firmlink_cave.c
     fl_src = cave_dir / "firmlink_cave.c"
     code_budget = 0x900
@@ -13016,7 +13187,8 @@ def patch_vfs_firmlinks(fk: FilesetKernel, cave_dir: Path) -> None:
             "k_cache_dotdot_ret": cache_dotdot_va + 4,
             "k_cache_hit_ret": cache_hit_va + 4,
             "k_buildpath_start_ret": bp_start_va + 4,
-            "k_buildpath_step_ret": bp_step_va + 4,
+            "k_buildpath_step_check": bp_step_va + 4,
+            "k_buildpath_step_nocheck": bp_step_nocheck_va,
             "k_apfs_vol_role_ret": role_load_va + 4,
             "k_apfs_vol_group_ret": vg_addr_va + 4,
             "k_apfs_vol_caps_orig": vol_caps_va + 4,
@@ -13060,9 +13232,6 @@ def patch_vfs_firmlinks(fk: FilesetKernel, cave_dir: Path) -> None:
         code_va=volfs_va,
         data_va=data_va,
         externals={
-            "k_vnode_ref": syms["_vnode_ref"],
-            "k_vnode_rele": syms["_vnode_rele"],
-            "k_vnode_get": syms["_vnode_get"],
             "k_vnode_put": syms["_vnode_put"],
             "k_vnode_getparent": syms["_vnode_getparent"],
             "k_vnode_mount": syms["_vnode_mount"],
@@ -13070,6 +13239,10 @@ def patch_vfs_firmlinks(fk: FilesetKernel, cave_dir: Path) -> None:
             "k_vnode_getattr": syms["_vnode_getattr"],
             "k_apfs_vfsop_vget": syms["_apfs_vfsop_vget"],
             "k_vget_with_fsid": vget_with_fsid_va,
+            "k_build_path": bp_va,
+            "k_kheap_namei": namei_heap_va,
+            "k_kalloc_ext": syms["_kalloc_ext"],
+            "k_kfree_ext": syms["_kfree_ext"],
             "k_kalloc_data": volfs_kalloc_data_va,
             "k_kfree_data": volfs_kfree_data_va,
             "k_copyin": syms["_copyin"],
@@ -13152,7 +13325,7 @@ def patch_vfs_firmlinks(fk: FilesetKernel, cave_dir: Path) -> None:
         "vfs.firmlink_buildpath_step_hook",
         bp_step_va,
         fk.encode_b(bp_step_va, fl_syms["tramp_buildpath_step"], link=False),
-        expected_insn=0xAA1003FC,
+        expected_insn=bp_step_insn,
         note="_build_path_with_parent: map firmlink dst_vp -> src_vp on parent climb step",
     )
     fk.patch_u32(
