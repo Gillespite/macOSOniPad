@@ -266,6 +266,45 @@ else:
 PY
 }
 
+# The serial console runs over the two SBU wires, which USB 2.0 cables do not have. The chip in the cable says what
+# it is: read it from the Mac's own registry (nothing is sent to the iPad). RID 0 = the DFU port, as in macvdmtool.
+cable_is_usb2_only() {
+    "$PYTHON" - <<'PY' 2>/dev/null
+import plistlib, subprocess, sys
+
+def walk(node):
+    if isinstance(node, dict):
+        yield node
+        node = node.get("IORegistryEntryChildren", [])
+    if isinstance(node, list):
+        for child in node:
+            yield from walk(child)
+
+for port in plistlib.loads(subprocess.check_output(["ioreg", "-a", "-w0", "-l", "-r", "-c", "AppleHPM"])):
+    if port.get("RID") != 0:
+        continue
+    for node in walk(port):
+        vdos = (node.get("Metadata") or {}).get("VDOs") or []
+        if node.get("IORegistryEntryName") == "SOP'" and len(vdos) >= 4:
+            header, cable = (int.from_bytes(vdos[i], "little") for i in (0, 3))
+            # Product type 3 = passive cable; highest speed 0 = USB 2.0 only
+            sys.exit(0 if (header >> 27) & 7 == 3 and cable & 7 == 0 else 1)
+sys.exit(1)
+PY
+}
+
+# Succeeds, and says why, if the cable rules the serial console out.
+no_serial_over_usb2_cable() {
+    cable_is_usb2_only || return 1
+    warn "This USB-C cable has USB 2.0 wires only and cannot carry the serial console. macOS starts without it:"
+    warn "watch the iPad screen. For the boot log on this Mac use a USB 3 cable."
+}
+
+# Silence on the serial console (status 3) does not prove a failed boot: the iPad's screen decides.
+silent_boot_ok() {
+    [ -t 0 ] && ask_yes_no "Is the iPad starting anyway (Apple logo or text on its screen)?" "Y"
+}
+
 detect_rp2350_mode() {
     if [ -f "$PERSONAL_DIR/.rp2350_mode" ]; then
         local m
@@ -295,14 +334,14 @@ query_iboot_version() {
 }
 
 wait_recovery() {
-    local secs="${1:-45}" i=0 m=""
-    while [ "$i" -lt "$secs" ]; do
+    # Real time, not rounds: "irecovery -q" itself waits ~10 s when no device is connected.
+    local secs="${1:-45}" m="" t0="$SECONDS"
+    while [ $((SECONDS - t0)) -lt "$secs" ]; do
         m="$("$IRECOVERY" -q 2>/dev/null | sed -n 's/^MODE: *//p' | head -1 || true)"
         if [ "$m" = "Recovery" ]; then
             return 0
         fi
         sleep 1
-        i=$((i + 1))
     done
     return 1
 }
@@ -330,6 +369,8 @@ verify_bootset() {
         sha="$(shasum -a 256 "$bd/iBSS.patched.raw" | awk '{print $1}')"
         [ "$sha" = "$EXPECTED_J417_IBSS_SHA256" ] || \
             die "$set iBSS.patched.raw SHA-256 mismatch: got $sha, expected $EXPECTED_J417_IBSS_SHA256 (verified 22G100 EKEY-only iBSS)"
+    elif ! LC_ALL=C grep -aq 'iBoot-11881\.' "$bd/iBSS.patched.raw"; then
+        die "$set iBSS.patched.raw is not the 22G100 iBoot-11881 (run scripts/fetch-firmware.sh, then ./start.sh rebuild)"
     fi
 
     # Verify kernelcache.img4 uses iBoot-11881-compatible LZFSE (bvx2) without incompatible PAYP
@@ -990,14 +1031,18 @@ cmd_boot_nvme() {
 
     if [ "$from_recovery" -eq 0 ]; then
         info "Uploading iBSS-stick.patched.raw ($set) to pwned DFU (NVMe fsboot)..."
-        "$PYTHON" "$SEND_IBSS" "$bd/iBSS-stick.patched.raw" --pwned-timeout 120
+        "$PYTHON" "$SEND_IBSS" "$bd/iBSS-stick.patched.raw" --pwned-timeout 120 || \
+            die "iBSS upload failed (no iPad in pwned DFU?)."
         info "Waiting for iBoot-11881 Recovery mode..."
         wait_recovery 45 || die "Timed out waiting for Recovery mode after iBSS-stick upload."
         sleep 1
     fi
     assert_iboot_11881
 
-    if [ "${MACOSONIPAD_AUTO_SERIAL:-1}" = "1" ] && [ -x "$MACVDMTOOL" ]; then
+    local rc=0
+    if no_serial_over_usb2_cable; then
+        serial_ok=0
+    elif [ "${MACOSONIPAD_AUTO_SERIAL:-1}" = "1" ] && [ -x "$MACVDMTOOL" ]; then
         info "Enabling USB-C SBU UART serial console (/dev/cu.debug-console)..."
         run_sudo "$MACVDMTOOL" serial || { serial_ok=0; warn "macvdmtool serial returned non-zero (continuing)"; }
     fi
@@ -1010,7 +1055,7 @@ cmd_boot_nvme() {
 
     local log_file="$LOG_DIR/${set}-nvme-$(date +%Y%m%d-%H%M%S).log"
     info "Triggering NVMe fsboot via 'bootx' and capturing SBU UART (up to ${uart_secs}s) -> $log_file"
-    "$PYTHON" - "$IRECOVERY" "$log_file" "$uart_secs" <<'PY'
+    "$PYTHON" - "$IRECOVERY" "$log_file" "$uart_secs" <<'PY' || rc=$?
 import os, select, subprocess, sys, termios, time
 
 irec, log_path, secs = sys.argv[1], sys.argv[2], float(sys.argv[3])
@@ -1100,11 +1145,13 @@ if rc != 0:
     print(f"\n[macOSOniPad] Error: irecovery bootx exited with status {rc}", file=sys.stderr)
     sys.exit(rc)
 if total == 0:
-    print(f"\n[macOSOniPad] Error: no UART output received after bootx ({secs:.0f}s) — boot did not reach kernel serial (log: {log_path})", file=sys.stderr)
-    sys.exit(1)
+    print(f"\n[macOSOniPad] Error: no UART output received after bootx ({secs:.0f}s): the kernel hangs early, or its serial console does not reach this Mac (log: {log_path})", file=sys.stderr)
+    sys.exit(3)
 ms_str = ", ".join(milestones) if milestones else "serial-active"
 print(f"\n[macOSOniPad] Boot UART verified (milestones: {ms_str}; {total} bytes saved to {log_path})")
 PY
+    if [ "$rc" -eq 3 ] && silent_boot_ok; then rc=0; fi
+    return "$rc"
 }
 
 cmd_rebuild() {
@@ -1143,7 +1190,8 @@ cmd_ibss() {
     [ -f "$SEND_IBSS" ] || die "Missing $SEND_IBSS"
 
     info "Uploading verified 22G100 iBSS ($set) to pwned DFU (works on RP2350 or direct Mac USB-C!)..."
-    "$PYTHON" "$SEND_IBSS" "$bd/iBSS.patched.raw" --pwned-timeout 120
+    "$PYTHON" "$SEND_IBSS" "$bd/iBSS.patched.raw" --pwned-timeout 120 || \
+        die "iBSS upload failed (no iPad in pwned DFU?)."
     info "Waiting for iBoot-11881 Recovery mode..."
     wait_recovery 45 || die "Timed out waiting for Recovery mode after iBSS upload."
     sleep 1
@@ -1179,7 +1227,10 @@ cmd_boot_from_recovery() {
     wait_recovery 15 || die "iPad not detected in Recovery mode on Mac USB."
     assert_iboot_11881
 
-    if [ "${MACOSONIPAD_AUTO_SERIAL:-1}" = "1" ] && [ -x "$MACVDMTOOL" ]; then
+    local rc=0
+    if no_serial_over_usb2_cable; then
+        serial_ok=0
+    elif [ "${MACOSONIPAD_AUTO_SERIAL:-1}" = "1" ] && [ -x "$MACVDMTOOL" ]; then
         info "Enabling USB-C SBU UART serial console (/dev/cu.debug-console)..."
         run_sudo "$MACVDMTOOL" serial || { serial_ok=0; warn "macvdmtool serial returned non-zero (continuing boot)"; }
     fi
@@ -1286,7 +1337,7 @@ cmd_boot_from_recovery() {
 
     local log_file="$LOG_DIR/${set}-$(date +%Y%m%d-%H%M%S).log"
     info "[6/6] Executing bootx and capturing SBU UART (up to ${uart_secs}s; fails non-zero on panic or silent hang) -> $log_file"
-    "$PYTHON" - "$IRECOVERY" "$log_file" "$uart_secs" "$single_user" <<'PY'
+    "$PYTHON" - "$IRECOVERY" "$log_file" "$uart_secs" "$single_user" <<'PY' || rc=$?
 import os, select, subprocess, sys, termios, time
 
 irecovery, log_path, secs, single_user = sys.argv[1], sys.argv[2], float(sys.argv[3]), sys.argv[4] == "1"
@@ -1383,14 +1434,16 @@ if rc != 0:
     print(f"\n[macOSOniPad] Error: irecovery bootx exited with status {rc}", file=sys.stderr)
     sys.exit(rc)
 if total == 0:
-    print(f"\n[macOSOniPad] Error: no UART output received after bootx ({secs:.0f}s) — boot did not reach kernel serial (log: {log_path})", file=sys.stderr)
-    sys.exit(1)
+    print(f"\n[macOSOniPad] Error: no UART output received after bootx ({secs:.0f}s): the kernel hangs early, or its serial console does not reach this Mac (log: {log_path})", file=sys.stderr)
+    sys.exit(3)
 ms_str = ", ".join(milestones) if milestones else "serial-active"
 if stopped_reason:
     print(f"\n[macOSOniPad] Boot UART verified ({stopped_reason}; milestones: {ms_str}; {total} bytes saved to {log_path})")
 else:
     print(f"\n[macOSOniPad] Boot UART verified (milestones: {ms_str}; {total} bytes saved to {log_path})")
 PY
+    if [ "$rc" -eq 3 ] && silent_boot_ok; then rc=0; fi
+    return "$rc"
 }
 
 overlay_multitouch_if_needed() {
@@ -1709,11 +1762,21 @@ cmd_guided_boot() {
             fi
         fi
 
+        printf '     Missed more than once? Change the order: unplug the RP2350 from the Mac, plug the iPad into the\n'
+        printf '     RP2350, then plug the RP2350 into the Mac (it starts, powers the iPad, and runs by itself).\n'
+
         printf '\nStep 3 of 3 — Move iPad back to your Mac DFU port:\n'
         printf '  1. As soon as the RP2350 LED turns solid green, unplug the iPad from the RP2350.\n'
         printf '  2. Plug the iPad directly back into your Mac DFU port using your USB-C to USB-C 3.0+ data cable.\n'
         printf '     (The screen stays completely black — that is normal in pwned DFU.)\n'
-        pause_enter "Press Return once the iPad is plugged back into your Mac DFU port..."
+        printf '  If the LED never turned green, the exploit missed: type r and press Return to start over.\n'
+        local led_ans=""
+        printf '\nPress Return once the iPad is plugged back into your Mac DFU port (r = LED was not green)... '
+        read -r led_ans
+        if [ "$led_ans" = "r" ] || [ "$led_ans" = "R" ]; then
+            printf '\n'
+            continue
+        fi
 
         if [ "$use_nvme" -eq 1 ]; then
             if ( cmd_boot_nvme "$set" --uart-secs "$uart_secs" ); then
@@ -1734,7 +1797,7 @@ cmd_guided_boot() {
     if [ "$mode" = "ramdisk" ]; then
         info "Waiting for ipad_ramdiskd over USB..."
         local ok=0 t=0
-        while [ "$t" -lt 20 ]; do
+        while [ "$t" -lt 90 ]; do
             if "$PYTHON" "$REPO/scripts/install-ramdisk.sh" ping >/dev/null 2>&1; then
                 ok=1
                 break
