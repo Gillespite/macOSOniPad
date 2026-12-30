@@ -9130,6 +9130,31 @@ def patch_hdcp_and_hpm_no_deadlock(fk: FilesetKernel) -> None:
         )
 
 
+def patch_fsevent_unmount_no_wait(fk: FilesetKernel) -> None:
+    """Unmount a volume at once, as the macOS kernel does.
+
+    Before every unmount the iPadOS kernel tells the listeners of /dev/fsevents to let go of the volume and waits until
+    all of them have answered, up to 10 s (fsevent_unmount). The fseventsd of macOS listens to everything, but has no
+    answer to this event, so every eject took 10 s.
+    """
+    kernel = "com.apple.kernel"
+    waits = fk.find_adrp_add_xrefs(fk.find_cstring(b"fsevent_unmount_pending\x00", kernel), kernel)
+    if not waits:
+        raise LookupError("fsevent_unmount does not wait for an answer")
+    start = min(waits)
+    while fk.read_u32(start) != 0xD503237F:  # pacibsp
+        start -= 4
+        if min(waits) - start > 0x800:
+            raise LookupError("Could not find the start of fsevent_unmount")
+    fk.patch_u32(
+        "xnu.fsevent_unmount_no_wait",
+        start,
+        0xD65F03C0,  # ret
+        expected_insn=0xD503237F,
+        note="Do not ask fseventsd before an unmount, it never answers",
+    )
+
+
 def patch_lifs_no_vfs_setowner(fk: FilesetKernel) -> None:
     """NOP iPadOS-only vfs_setowner(mp, lmp->uid, lmp->gid) in lifs_mount.
 
@@ -9196,6 +9221,34 @@ def patch_lifs_no_vfs_setowner(fk: FilesetKernel) -> None:
         call_sites[0],
         NOP,
         note="lifs_mount: skip iPadOS-only vfs_setowner(mp, 0, 0) so MNT_IGNORE_OWNERSHIP keeps KAUTH_UID_NONE (-101 -> 99/caller)",
+    )
+
+
+def patch_lifs_xattr_flag(fk: FilesetKernel) -> None:
+    """Keep the "._" files of exFAT and FAT volumes together with their files, as on macOS.
+
+    These volumes cannot store extended attributes (tags, icons, resource forks), so the kernel puts them into a file
+    "._name" and has to rename and delete it too. It does that only for file systems without VFS_TBLNATIVEXATTR. The
+    lifs driver of iPadOS sets this flag unless vfs.generic.lifs.force_vfs_xattr_emulation is 1, and reads that when it
+    is loaded, long before apfs_boot_util switches it on. The driver of macOS never sets the flag.
+    """
+    seg = fk.entries["com.apple.filesystems.lifs"].segments["__TEXT_EXEC"]
+    old = (
+        0x7100011F,  # cmp  w8, #0
+        0x528C8528,  # mov  w8, #0x6429
+        0x528C8D29,  # mov  w9, #0x6469           | VFS_TBLNATIVEXATTR
+        0x1A880128,  # csel w8, w9, w8, eq
+    )
+    data = struct.pack("<4I", *old)
+    pos = fk.buf.find(data, seg.fileoff, seg.fileoff + seg.filesize)
+    if pos == -1 or fk.buf.find(data, pos + 4, seg.fileoff + seg.filesize) != -1:
+        raise LookupError("Expected 1 choice of the flags of lifs")
+    fk.patch_u32(
+        "lifs.no_native_xattr",
+        fk.off_to_va(pos) + 8,
+        0x528C8529,  # mov w9, #0x6429
+        expected_insn=old[2],
+        note="exFAT and FAT have no extended attributes of their own: rename and delete the ._ files",
     )
 
 
@@ -14771,6 +14824,8 @@ def _apply_all_kernel_patches_inner(
     if os.environ.get("MACOSONIPAD_NO_HDCP_WAIT", "1") == "1":
         patch_hdcp_and_hpm_no_deadlock(fk)
     patch_lifs_no_vfs_setowner(fk)
+    patch_lifs_xattr_flag(fk)
+    patch_fsevent_unmount_no_wait(fk)
     kextport_env = os.environ.get("MACOSONIPAD_KEXTPORT", "").strip()
     kp_names: list[str] = []
     if kextport_env and kextport_env != "0":
