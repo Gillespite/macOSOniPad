@@ -1335,6 +1335,24 @@ PY
     ;;
 esac
 
+# The 12.9" panel (2732x2048, i.e. 1366x1024 in HiDPI) has the same problem: every larger size
+# System Settings offers is 1x and blurry. Add HiDPI sizes around 1366x1024.
+case "${BOARD:-j417}" in
+j420 | j421)
+    DISP_OVR="$TARGET/Library/Displays/Contents/Resources/Overrides/DisplayVendorID-610"
+    mkdir -p "$DISP_OVR"
+    "$PYTHON" - "$DISP_OVR/DisplayProductID-756e6b6e" <<'PY'
+import plistlib, struct, sys
+sizes = [(1440, 1080), (1536, 1152), (1600, 1200), (1728, 1296)]
+with open(sys.argv[1], "wb") as f:
+    plistlib.dump({
+        "DisplayVendorID": 0x610, "DisplayProductID": 0x756E6B6E, "DisplayProductName": "iPad",
+        "scale-resolutions": [struct.pack(">III", w * 2, h * 2, 1) for w, h in sizes],
+    }, f)
+PY
+    ;;
+esac
+
 # On case-sensitive internal APFS volumes, macOS daemons sometimes request lowercase .sb profile
 # names (e.g. com.apple.scopedbookmarkagent vs com.apple.ScopedBookmarkAgent.sb). Add symlinks.
 if [ -d "$TARGET/System/Library/Sandbox/Profiles" ]; then
