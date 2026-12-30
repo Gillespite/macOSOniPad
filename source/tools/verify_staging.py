@@ -125,10 +125,16 @@ def verify_stage_account() -> None:
             assert (d / ".localized").is_file(), f"Missing {sub}/.localized"
             assert stat.S_IMODE(d.stat().st_mode) == want_mode, f"Wrong mode on {sub}"
         assert stat.S_IMODE((home / "Public/Drop Box").stat().st_mode) == 0o733
+        assert stat.S_IMODE(home.stat().st_mode) == 0o750
+        assert stat.S_IMODE((home / "Library/Preferences").stat().st_mode) == 0o700
+        assert guid == f"FFFFEEEE-DDDD-CCCC-BBBB-AAAA{uid:08X}", (
+            "The iPadOS kernel ignores ACL entries for an account with another UUID"
+        )
 
         # 5. Verify SetupAssistant & MiniBuddy skip + SoftwareUpdate baseline version tracking
         sa = plistlib.loads((home / "Library/Preferences/com.apple.SetupAssistant.plist").read_bytes())
         assert sa["MiniBuddyLaunchReason"] == 0 and sa["GPOnboardingHasShown"] is True
+        assert (home / ".skipbuddy").is_file()
         assert sa["selectedFDEEscrowType"] == "DeclinedFDE"
         ulw = plistlib.loads((home / "Library/Preferences/com.apple.loginwindow.plist").read_bytes())
         assert ulw["MiniBuddyLaunch"] is False and ulw["oneTimeSSMigrationComplete"] is True
@@ -230,6 +236,11 @@ def verify_stage_rootfs_invariants() -> None:
     assert not bad, f"Regressed disabled.plist: daemons must stay enabled: {sorted(bad)}"
     assert len(disabled_daemons) <= 7, f"disabled.plist grew unexpectedly ({len(disabled_daemons)}): {disabled_daemons}"
 
+    # launchd ignores disabled.plist for this service, which would write to the Update volume of iPadOS
+    assert 'LaunchDaemons/com.apple.mobile.softwareupdated.plist.disabled"' in sr, (
+        "stage-rootfs.sh must retire com.apple.mobile.softwareupdated.plist"
+    )
+
     # Verify absentd never replaces mobileactivationd
     assert 'ABSENT_DAEMONS=()' in sr, "ABSENT_DAEMONS must default to empty in native Cryptex mode"
     absent_block = sr.split("ABSENT_DAEMONS=(")[1].split("done")[0]
@@ -246,6 +257,18 @@ def verify_stage_rootfs_invariants() -> None:
         "stage-rootfs.sh must install com.macosonipad.hid-prefs-sync in BTM_LA_DIR"
     )
     assert "hidutil property --set" not in sr, "Legacy hardcoded hid-accel stomp should not remain in stage-rootfs.sh"
+
+    # Verify com.macosonipad.login-user (cache folder of the lock screen, ACLs of the home folder) runs at startup
+    m_lu = re.search(
+        r'cat > "\$BTM_LD_DIR/com\.macosonipad\.login-user\.plist" <<\'PLIST\'\n(.*?)\nPLIST',
+        sr,
+        re.S,
+    )
+    assert m_lu, "Could not locate com.macosonipad.login-user.plist heredoc in stage-rootfs.sh"
+    lu_plist = plistlib.loads(m_lu.group(1).encode("utf-8"))
+    lu_path = "/usr/local/libexec/macosonipad-login-user.sh"
+    assert lu_plist.get("ProgramArguments") == [lu_path] and lu_plist.get("RunAtLoad") is True, lu_plist
+    assert f'chmod 755 "$TARGET{lu_path}"' in sr, "macosonipad-login-user.sh must be executable"
 
     # Verify native Keyboard.app LaunchAgent auto-starts in Aqua sessions from BTM_LA_DIR
     m_ipk = re.search(

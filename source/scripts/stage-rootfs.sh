@@ -506,6 +506,12 @@ if [ -f "$TARGET/System/Library/LaunchDaemons/com.apple.mobileactivationd.plist"
     mv "$TARGET/System/Library/LaunchDaemons/com.apple.mobileactivationd.plist" \
        "$TARGET/System/Library/LaunchDaemons/com.apple.mobileactivationd.plist.disabled"
 fi
+# launchd ignores disabled.plist for this one ("service label is in force-enabled list"). Its cleanup service would
+# mount the Update volume of iPadOS read-write, rewrite the update records there, and may even erase it.
+if [ -f "$TARGET/System/Library/LaunchDaemons/com.apple.mobile.softwareupdated.plist" ]; then
+    mv "$TARGET/System/Library/LaunchDaemons/com.apple.mobile.softwareupdated.plist" \
+       "$TARGET/System/Library/LaunchDaemons/com.apple.mobile.softwareupdated.plist.disabled"
+fi
 ABSENT_DAEMONS=()
 if [ "$CRYPTEX_MODE" != "native" ]; then
     ABSENT_DAEMONS+=("$TARGET/usr/libexec/cryptexd")
@@ -1154,6 +1160,16 @@ if [ -f "$WINDOWSERVER_SB" ] && ! grep -q 'com.apple.accessories.transport-serve
     (global-name "com.apple.accessories.transport-server")|' "$WINDOWSERVER_SB"
 fi
 
+# Apple's own rule file for the HTML -> attributed string helper (stock 27.3.1 and 26.5.2) forgets the
+# icon service, which the helper reaches through WebKit's list of sharing services; 27 writes a report
+# (ExcUserFault_nsattributedstringagent-*.ips) for every such fault. Allow it as application.sb does.
+NSASA_SB="$TARGET/System/Library/Sandbox/Profiles/nsattributedstringagent.sb"
+if [ -f "$NSASA_SB" ] && ! grep -q '"com.apple.iconservices"' "$NSASA_SB"; then
+    sed -i '' 's|(global-name "com.apple.dock.server")|(global-name "com.apple.dock.server")\
+    (global-name "com.apple.iconservices")\
+    (global-name "com.apple.iconservices.store")|' "$NSASA_SB"
+fi
+
 # Note: AppleKeyStoreUserClient denials in linkd/mlhostd/contextstored/deleted are
 # identical to stock macOS (do not patch individual daemon .sb profiles for AKS).
 
@@ -1782,6 +1798,62 @@ PLIST
 maybe_chown root:wheel "$BTM_LD_DIR/com.macosonipad.ipad-rotated.plist"
 chmod 644 "$BTM_LD_DIR/com.macosonipad.ipad-rotated.plist"
 
+# Two things the login account needs and that do not survive staging (a tar carries no ACLs):
+# 1. With automatic login, loginwindow creates its Metal device while it is still root (the snapshot for the login
+#    transition), and libsystem keeps root's cache folder for the life of the process. Once it runs as the user it may
+#    not enter that folder ("Failed to get cache main folder ... errno = 13"), so the lock screen compiled ~45 GPU
+#    programs again for every minute of its clock (1.5 s each time). Give the user this one subfolder.
+# 2. The "deny delete" entries that createhomedir sets on a home folder; without them Documents, Downloads, Library...
+#    can be deleted or renamed by accident.
+cat > "$TARGET/usr/local/libexec/macosonipad-login-user.sh" <<'LOGIN_USER_SH'
+#!/bin/sh
+PATH=/usr/bin:/bin:/usr/sbin:/sbin
+u=$(defaults read /Library/Preferences/com.apple.loginwindow autoLoginUser 2>/dev/null) || exit 0
+id "$u" >/dev/null 2>&1 || exit 0
+
+c=$(getconf DARWIN_USER_CACHE_DIR)
+d="${c%/}/com.apple.loginwindow"
+if [ -d "$c" ] && [ ! -L "$d" ]; then
+    # A group entry: this kernel ignores ACL entries for an account with a random UUID (see stage_account.py).
+    chmod +a "group:staff allow search" "$c"
+    # What loginwindow stored as root (login window after a logout) would lock the user out again; it is only a cache.
+    [ -z "$(find "$d" ! -user "$u" 2>/dev/null | head -n 1)" ] || rm -rf "$d"
+    install -d -o "$u" -g staff -m 755 "$d" "$d/com.apple.metal" "$d/com.apple.metalfe"
+fi
+
+h=$(dscl . -read "/Users/$u" NFSHomeDirectory 2>/dev/null | sed -n 's/^NFSHomeDirectory: //p')
+if [ -d "$h" ] && [ -z "$(ls -led "$h" | sed 1d)" ]; then
+    for f in . Desktop Documents Downloads Library Library/Compositions Library/Favorites Library/FontCollections \
+             "Library/Input Methods" Library/Preferences Music Pictures Public "Public/Drop Box"; do
+        [ ! -d "$h/$f" ] || [ -L "$h/$f" ] || chmod +a "group:everyone deny delete" "$h/$f"
+    done
+    rights=list,add_file,search,delete,add_subdirectory,delete_child,readattr,writeattr,readextattr,writeextattr
+    rights=$rights,readsecurity,writesecurity,chown,file_inherit,directory_inherit
+    [ ! -d "$h/Public/Drop Box" ] || chmod +a# 1 "user:$u allow $rights" "$h/Public/Drop Box"
+fi
+exit 0
+LOGIN_USER_SH
+chmod 755 "$TARGET/usr/local/libexec/macosonipad-login-user.sh"
+maybe_chown root:wheel "$TARGET/usr/local/libexec/macosonipad-login-user.sh"
+cat > "$BTM_LD_DIR/com.macosonipad.login-user.plist" <<'PLIST'
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>Label</key>
+    <string>com.macosonipad.login-user</string>
+    <key>ProgramArguments</key>
+    <array>
+        <string>/usr/local/libexec/macosonipad-login-user.sh</string>
+    </array>
+    <key>RunAtLoad</key>
+    <true/>
+</dict>
+</plist>
+PLIST
+maybe_chown root:wheel "$BTM_LD_DIR/com.macosonipad.login-user.plist"
+chmod 644 "$BTM_LD_DIR/com.macosonipad.login-user.plist"
+
 # Stage event-driven user HID preferences & keyboard modifier-mapping restorer in BTM LaunchAgents
 # (suppresses spurious "Background Items Added" notifications while launchd auto-bootstraps it).
 # Replaces the old one-shot hardcoded hid-accel script so user Mouse/Scroll/Trackpad/Double-Click
@@ -2225,6 +2297,18 @@ if ! grep -q 'AppleMultitouchTimestampSyncUC' "$TARGET/System/Library/Sandbox/Pr
 fi
 if ! grep -q 'com.apple.accessories.transport-server' "$TARGET/System/Library/Sandbox/Profiles/com.apple.WindowServer.sb"; then
     echo "Verification failed: com.apple.WindowServer.sb missing com.apple.accessories.transport-server sandbox rule." >&2
+    exit 1
+fi
+if ! grep -q '"com.apple.iconservices.store"' "$TARGET/System/Library/Sandbox/Profiles/nsattributedstringagent.sb"; then
+    echo "Verification failed: nsattributedstringagent.sb missing com.apple.iconservices sandbox rule." >&2
+    exit 1
+fi
+# 6,400+ stock bundles share one hard-linked CodeResources. If a codesign call above wrote through it,
+# every one of them fails Apple's signature check, so test a bundle that nothing here touches.
+_stock="$TARGET/System/Library/PrivateFrameworks/AppleAccountUI.framework/PlugIns/AAUIFollowUpExtension_macOS.appex"
+if ! codesign -v --no-strict "$_stock" 2>/dev/null; then
+    echo "Verification failed: the CodeResources file shared by the stock bundles was overwritten" \
+        "(unlink _CodeSignature before codesign)." >&2
     exit 1
 fi
 if [ -f "$TARGET/System/Library/Video/Plug-Ins/AppleVideoDecoder.bundle/Contents/MacOS/AppleVideoDecoder" ] && \
