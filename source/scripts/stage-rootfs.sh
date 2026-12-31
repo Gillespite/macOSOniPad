@@ -1398,7 +1398,7 @@ esac
 # The 12.9" panel (2732x2048, i.e. 1366x1024 in HiDPI) has the same problem: every larger size
 # System Settings offers is 1x and blurry. Add HiDPI sizes around 1366x1024.
 case "${BOARD:-j417}" in
-j420 | j421)
+j420 | j421 | j320 | j320x | j321 | j321x)
     DISP_OVR="$TARGET/Library/Displays/Contents/Resources/Overrides/DisplayVendorID-610"
     mkdir -p "$DISP_OVR"
     "$PYTHON" - "$DISP_OVR/DisplayProductID-756e6b6e" <<'PY'
