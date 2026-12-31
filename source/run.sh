@@ -538,7 +538,7 @@ cmd_setup() {
     # Re-source config.env now that .venv/bin/python and Homebrew tools exist
     unset PYTHON
     reload_config
-    mkdir -p "$SCRATCH_DIR/ipsw" "$SCRATCH_DIR/src" "$LOG_DIR" "$PERSONAL_DIR" "$REPO/out/tools"
+    mkdir -p "$SCRATCH_DIR/ipsw" "$SCRATCH_DIR/src" "$LOG_DIR" "$PERSONAL_DIR" "$REPO/out/tools" "$REPO/.cache"
 
     # 4. Build macvdmtool if missing
     if [ ! -x "$MACVDMTOOL" ]; then
