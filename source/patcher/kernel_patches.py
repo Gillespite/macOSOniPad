@@ -8342,6 +8342,407 @@ def patch_sep_quiesce_unbooted(fk: FilesetKernel) -> None:
             )
 
 
+def patch_sep_rsep_preload(fk: FilesetKernel) -> None:
+    """Boot iBEC-preloaded rsep firmware directly inside AppleSEPManager without ART or boot panic.
+
+    Opt-in via MACOSONIPAD_SEP_PRELOAD=1:
+      1. Pass payload type 1 (rsep) instead of 0 (sepi) to AppleSEPFirmware::fromPreload().
+      2. Pass useART=0 to cold-boot AppleSEPManager::_bootSEP() so native iPadOS xART is untouched.
+      3. Replace the cold-boot cbz panic assert with an unconditional branch to the success/continue path
+         so a SEPROM rejection logs cleanly instead of panicking in _setPowerState.cold.10.
+    """
+    sep = "com.apple.driver.AppleSEPManager"
+    te = fk.entries[sep].segments["__TEXT_EXEC"]
+
+    # 1. sepfw-loaded -> fromPreload(mapper, type=1)
+    # Note: AppleSEPManager contains 2 xrefs to "sepfw-loaded" (start + AppleSEPXART);
+    # pick the unique one followed by `mov w1, #0; bl fromPreload`.
+    sl_sva = fk.find_cstring(b"sepfw-loaded\x00", sep)
+    sl_xrefs = fk.find_adrp_add_xrefs(sl_sva, sep)
+    type_hits: list[int] = []
+    for xva in sl_xrefs:
+        for d in range(4, 0x38, 4):
+            va = xva + d
+            w0 = fk.read_u32(va)
+            w1 = fk.read_u32(va + 4)
+            if w0 == 0x52800001 and (w1 & 0xFC000000) == 0x94000000:  # mov w1, #0; bl fromPreload
+                if va not in type_hits:
+                    type_hits.append(va)
+                break
+    if len(type_hits) != 1:
+        raise LookupError(
+            f"Expected 1 `mov w1, #0; bl fromPreload` after 'sepfw-loaded' xrefs {[hex(x) for x in sl_xrefs]}, found {[hex(x) for x in type_hits]}"
+        )
+    type_va = type_hits[0]
+    fk.patch_u32(
+        "sep.preload_type_rsep",
+        type_va,
+        0x52800021,  # mov w1, #1 (rsep)
+        expected_insn=0x52800001,
+        note="AppleSEPManager::start: AppleSEPFirmware::fromPreload(mapper, type=1 [rsep])",
+    )
+
+    # 2 & 3. Cold-boot _bootSEP(useART=0, hibernate=0) + no panic on failure
+    assert_sva = fk.find_cstring(b"_bootSEP(true, hibernate_resume) == kIOReturnSuccess\x00", sep)
+    assert_xrefs = fk.find_adrp_add_xrefs(assert_sva, sep)
+    if len(assert_xrefs) != 1:
+        raise LookupError(f"Expected 1 _bootSEP cold-boot assert xref in {sep}, found {len(assert_xrefs)}")
+    stub_va = None
+    for d in range(4, 0x44, 4):
+        va = assert_xrefs[0] - d
+        if fk.read_u32(va) == 0xD503237F:  # pacibsp
+            stub_va = va - 4 if fk.read_u32(va - 4) == 0xD503245F else va
+            break
+    if stub_va is None:
+        raise LookupError(f"Could not find cold stub prologue before {assert_xrefs[0]:#x}")
+
+    bl_hits: list[int] = []
+    for off in range(0, te.filesize, 4):
+        va = te.vmaddr + off
+        w = fk.read_u32(va)
+        if (w & 0xFC000000) == 0x94000000:
+            imm26 = w & 0x03FFFFFF
+            if imm26 & (1 << 25):
+                imm26 -= 1 << 26
+            if va + imm26 * 4 == stub_va:
+                bl_hits.append(va)
+    if len(bl_hits) != 1:
+        raise LookupError(f"Expected 1 bl to _bootSEP cold stub {stub_va:#x}, found {len(bl_hits)}")
+    bl_cold = bl_hits[0]
+
+    w_x0 = fk.read_u32(bl_cold - 0x14)
+    w_w1 = fk.read_u32(bl_cold - 0x10)
+    w_w2 = fk.read_u32(bl_cold - 0x0C)
+    w_bl = fk.read_u32(bl_cold - 0x08)
+    w_cbz = fk.read_u32(bl_cold - 0x04)
+    if (
+        w_x0 != 0xAA1303E0
+        or w_w1 != 0x52800021
+        or w_w2 != 0x52800002
+        or (w_bl & 0xFC000000) != 0x94000000
+        or (w_cbz & 0xFF00001F) != 0x34000000
+    ):
+        raise LookupError(
+            f"Unexpected cold-boot _bootSEP sequence before {bl_cold:#x}: "
+            f"{w_x0:#010x} {w_w1:#010x} {w_w2:#010x} {w_bl:#010x} {w_cbz:#010x}"
+        )
+    imm19 = (w_cbz >> 5) & 0x7FFFF
+    if imm19 & (1 << 18):
+        imm19 -= 1 << 19
+    ok_target = (bl_cold - 0x04) + (imm19 << 2)
+
+    fk.patch_u32(
+        "sep.preload_boot_no_art",
+        bl_cold - 0x10,
+        0x52800001,  # mov w1, #0 (skip ART)
+        expected_insn=0x52800021,
+        note="AppleSEPManager::_setPowerState: cold-boot _bootSEP(useART=0, hibernate=0)",
+    )
+    fk.patch_u32(
+        "sep.preload_boot_no_panic",
+        bl_cold - 0x04,
+        fk.encode_b(bl_cold - 0x04, ok_target),
+        expected_insn=w_cbz,
+        note=f"AppleSEPManager::_setPowerState: b {ok_target:#x} (do not panic on cold-boot _bootSEP error)",
+    )
+
+
+def patch_sep_aks_rsep_shim(fk: FilesetKernel, cave_dir: Path) -> None:
+    """Shim AppleSEPKeyStore for A12Z rsep SEPOS.
+
+    1. Skips `sks` cmd 13 (`__ipc_make_system_keybag_v1`, which wedges `sks`) and records
+       `special_bag -> (real_handle, owner_tok)` in-kernel.
+    2. Serves `sks` cmd 45 (`__ipc_get_system_keybag` / `_aks_get_system`) from the alias table
+       and excludes sel `0x83` from handle rewriting.
+    3. Translates aliased handles and per-thread `owner_tok` (`msg+0x58` when `msg+0x60 == hint_h`)
+       across processes, and blocks `cmd 27` (`client_terminate`) for tokens owning active aliases.
+    4. In `sel 7` (`aks_get_lock_state`), only falls back to `0x4` on error for unmounted device
+       bags (`handle == 0 || handle == -6`) instead of short-circuiting all queries.
+    5. Caps `sks timeout strike` from 20 to 3 and exits cleanly with kIOReturnError (no panic).
+    Opt-in with MACOSONIPAD_NATIVE_SEP_KEYSTORE=1 (default on there, MACOSONIPAD_SEP_AKS_RSEP_SHIM=0 disables).
+    """
+    from .kcc import compile_cave
+
+    aks = "com.apple.driver.AppleSEPKeyStore"
+    te = fk.entries[aks].segments["__TEXT_EXEC"]
+    BTI_C, PACIBSP = 0xD503245F, 0xD503237F
+
+    def bl_target(va: int) -> int | None:
+        w = fk.read_u32(va)
+        if (w & 0xFC000000) != 0x94000000:
+            return None
+        imm = w & 0x03FFFFFF
+        if imm & (1 << 25):
+            imm -= 1 << 26
+        return va + imm * 4
+
+    def b_target(va: int) -> int | None:
+        w = fk.read_u32(va)
+        if (w & 0xFC000000) != 0x14000000:
+            return None
+        imm = w & 0x03FFFFFF
+        if imm & (1 << 25):
+            imm -= 1 << 26
+        return va + imm * 4
+
+    def cond_b_target(va: int) -> int | None:
+        w = fk.read_u32(va)
+        if (w & 0xFE000000) not in (0x34000000, 0x54000000):  # cbz/cbnz or b.cond
+            return None
+        imm = (w >> 5) & 0x7FFFF
+        if imm & (1 << 18):
+            imm -= 1 << 19
+        return va + imm * 4
+
+    def has_prologue(va: int, third: int) -> bool:
+        return (
+            te.vmaddr <= va < te.vmaddr + te.filesize
+            and fk.read_u32(va) == BTI_C
+            and fk.read_u32(va + 4) == PACIBSP
+            and fk.read_u32(va + 8) == third
+        )
+
+    # 1. __ipc_make_system_keybag_v1: `set handle %d as special bag %d` -> bl helper -> bl make_system (sub sp, #0x160)
+    sb_sva = fk.find_cstring(b"set handle %d as special bag %d", aks)
+    sb_xrefs = fk.find_adrp_add_xrefs(sb_sva, aks)
+    if len(sb_xrefs) != 1:
+        raise LookupError(f"Expected 1 'set handle ... special bag' xref, found {[hex(x) for x in sb_xrefs]}")
+    make_sys_hits: set[int] = set()
+    for d in range(4, 0x60, 4):
+        helper = bl_target(sb_xrefs[0] + d)
+        if helper is None:
+            continue
+        for e in range(0, 0x100, 4):
+            t = bl_target(helper + e)
+            if t is not None and has_prologue(t, 0xD10583FF):  # sub sp, sp, #0x160
+                make_sys_hits.add(t)
+    if len(make_sys_hits) != 1:
+        raise LookupError(f"Expected 1 __ipc_make_system_keybag_v1, found {[hex(x) for x in make_sys_hits]}")
+    make_sys_va = make_sys_hits.pop()
+
+    # 2. effective_bag_handle_actual: `invalid handle %d (_device_keybag_access` xref, walk back to prologue
+    ih_sva = fk.find_cstring(b"invalid handle %d (_device_keybag_access", aks)
+    ih_xrefs = fk.find_adrp_add_xrefs(ih_sva, aks)
+    if len(ih_xrefs) != 1:
+        raise LookupError(f"Expected 1 'invalid handle' xref, found {[hex(x) for x in ih_xrefs]}")
+    eff_actual_va = None
+    for d in range(4, 0x280, 4):
+        if has_prologue(ih_xrefs[0] - d, 0xD10303FF):  # sub sp, sp, #0xc0
+            eff_actual_va = ih_xrefs[0] - d
+            break
+    if eff_actual_va is None:
+        raise LookupError(f"Could not find effective_bag_handle_actual prologue before {ih_xrefs[0]:#x}")
+
+    # 2b. __ipc_get_system_keybag: unique bl in eff_actual_va+0x20..+0xb0 targeting sub sp, #0x150
+    get_sys_hits: set[int] = set()
+    for off in range(0x20, 0xB0, 4):
+        t = bl_target(eff_actual_va + off)
+        if t is not None and has_prologue(t, 0xD10543FF):  # sub sp, sp, #0x150
+            get_sys_hits.add(t)
+    if len(get_sys_hits) != 1:
+        raise LookupError(f"Expected 1 __ipc_get_system_keybag from {eff_actual_va:#x}, found {[hex(x) for x in get_sys_hits]}")
+    get_sys_va = get_sys_hits.pop()
+
+    # 3. effective_bag_handle_for_kpi: shares the tail call `b evaluate_session_keybag_handle`
+    eval_va = None
+    for off in range(0x40, 0x260, 4):
+        t = b_target(eff_actual_va + off)
+        if t is not None and has_prologue(t, 0xD104C3FF) and not (eff_actual_va <= t < eff_actual_va + 0x260):  # sub sp, #0x130
+            eval_va = t
+            break
+    if eval_va is None:
+        raise LookupError("Could not find evaluate_session_keybag_handle tail call")
+    eff_kpi_va = None
+    for off in range(0, te.filesize, 4):
+        va = te.vmaddr + off
+        if b_target(va) == eval_va and not (eff_actual_va <= va < eff_actual_va + 0x260):
+            for d in range(0, 0x60, 4):
+                if has_prologue(va - d, 0xA9BE4FF4):  # stp x20, x19, [sp, #-0x20]!
+                    if eff_kpi_va not in (None, va - d):
+                        raise LookupError("Ambiguous effective_bag_handle_for_kpi")
+                    eff_kpi_va = va - d
+                    break
+    if eff_kpi_va is None:
+        raise LookupError("Could not find effective_bag_handle_for_kpi")
+
+    # 4. AppleKeyStore::unload_keybag: `mov w1, #4; bl effective_bag_handle_actual` ... `bl unload_keybag`
+    unload_hits: set[int] = set()
+    for off in range(0, te.filesize - 0x60, 4):
+        va = te.vmaddr + off
+        if fk.read_u32(va) == 0x52800081 and bl_target(va + 4) == eff_actual_va:  # mov w1, #4
+            for d in range(8, 0x40, 4):
+                t = bl_target(va + d)
+                if t is not None and has_prologue(t, 0xA9BC5FF8):  # stp x24, x23, [sp, #-0x40]!
+                    unload_hits.add(t)
+    if len(unload_hits) != 1:
+        raise LookupError(f"Expected 1 AppleKeyStore::unload_keybag, found {[hex(x) for x in unload_hits]}")
+    unload_va = unload_hits.pop()
+
+    # 5. sep_deliver_msg_gated thunk, strike cmp/b.ge, and clean kIOReturnError epilogue
+    strike_sva = fk.find_cstring(b"sks timeout strike %d", aks)
+    strike_xrefs = fk.find_adrp_add_xrefs(strike_sva, aks)
+    if len(strike_xrefs) != 1:
+        raise LookupError(f"Expected 1 'sks timeout strike' xref in {aks}, found {[hex(x) for x in strike_xrefs]}")
+    strike_xva = strike_xrefs[0]
+
+    deliver_va = None
+    for d in range(4, 0x1000, 4):
+        va = strike_xva - d
+        if va - 4 < te.vmaddr:
+            break
+        if (
+            fk.read_u32(va - 4) == 0x14000001  # b +4 (thunk -> sep_deliver_msg_gated)
+            and fk.read_u32(va) == BTI_C
+            and fk.read_u32(va + 4) == PACIBSP
+        ):
+            deliver_va = va
+            break
+    if deliver_va is None:
+        raise LookupError(f"Could not find sep_deliver_msg_gated prologue before {strike_xva:#x}")
+    thunk_b_va = deliver_va - 4
+
+    cmp_va = None
+    for d in range(4, 0x80, 4):
+        va = strike_xva - d
+        if fk.read_u32(va) == 0x710052BF and (fk.read_u32(va + 4) & 0xFF00001F) == 0x5400000A:
+            cmp_va = va
+            break
+    if cmp_va is None:
+        raise LookupError(f"Could not find `cmp w21, #0x14; b.ge` before {strike_xva:#x}")
+    bge_va = cmp_va + 4
+    orig_bge = fk.read_u32(bge_va)
+
+    err_seq = (
+        0xB94097F9,  # ldr w25, [sp, #0x94]
+        0xA9485BFA,  # ldp x26, x22, [sp, #0x80]
+        0xF85983B8,  # ldur x24, [x29, #-0x68]
+        0x5280579B,  # mov w27, #0x2bc
+        0x72BC001B,  # movk w27, #0xe000, lsl #16
+    )
+    clean_err_hits: list[int] = []
+    for off in range(4, 0x700, 4):
+        va = bge_va + off
+        if va + 20 > te.vmaddr + te.filesize:
+            break
+        if all(fk.read_u32(va + 4 * i) == w for i, w in enumerate(err_seq)):
+            clean_err_hits.append(va)
+    if len(clean_err_hits) != 1:
+        raise LookupError(
+            f"Expected 1 clean kIOReturnError epilogue after {bge_va:#x}, found {[hex(x) for x in clean_err_hits]}"
+        )
+    clean_err_va = clean_err_hits[0]
+
+    # 6. sel 7 (aks_get_lock_state): cbnz w0, err_orig at +0x30 and cbz w0, ok_target at +0x44 from `mov w1, #7; bl eff_actual`
+    sel7_hits: list[tuple[int, int, int, int]] = []
+    for off in range(0x20, te.filesize - 0x60, 4):
+        va = te.vmaddr + off
+        if fk.read_u32(va) != 0x528000E1 or bl_target(va + 4) != eff_actual_va:
+            continue
+        pva = va - 0x18
+        if (
+            fk.read_u32(pva) == 0x12800008
+            and fk.read_u32(pva + 4) == 0xB900CFE8
+            and fk.read_u32(pva + 8) == 0xF9401268
+        ):
+            cbnz_va = va + 0x30
+            cbz_va = va + 0x44
+            w_cbnz = fk.read_u32(cbnz_va)
+            w_cbz = fk.read_u32(cbz_va)
+            if (w_cbnz & 0xFF00001F) == 0x35000000 and (w_cbz & 0xFF00001F) == 0x34000000:
+                err_t = cond_b_target(cbnz_va)
+                ok_t = cond_b_target(cbz_va)
+                if err_t is not None and ok_t is not None:
+                    sel7_hits.append((cbnz_va, w_cbnz, err_t, ok_t))
+    if len(sel7_hits) != 1:
+        raise LookupError(f"Expected 1 sel 7 cbnz/cbz pair, found {len(sel7_hits)}")
+    sel7_cbnz_va, sel7_orig_cbnz, sel7_err_target, sel7_ok_target = sel7_hits[0]
+
+    for name, va, third in (
+        ("get_sys", get_sys_va, 0xD10543FF),
+        ("eff_actual", eff_actual_va, 0xD10303FF),
+        ("eff_kpi", eff_kpi_va, 0xA9BE4FF4),
+        ("unload", unload_va, 0xA9BC5FF8),
+    ):
+        if not has_prologue(va, third):
+            raise LookupError(f"{name} {va:#x} has an unexpected prologue")
+
+    shim_src = cave_dir / "sep_aks_rsep_shim_cave.c"
+    code_budget, data_budget = 0x600, 0x400
+    code_va = fk.allocate_exec_cave(code_budget, align=16, near_va=make_sys_va)
+    data_va = fk.allocate_data_cave(data_budget, align=16)
+
+    code, syms, bss = compile_cave(
+        shim_src,
+        code_va=code_va,
+        data_va=data_va,
+        externals={
+            "aks_get_sys_resume": get_sys_va + 0xC,
+            "aks_eff_actual_resume": eff_actual_va + 0xC,
+            "aks_eff_kpi_resume": eff_kpi_va + 0xC,
+            "aks_unload_kb_resume": unload_va + 0xC,
+            "aks_sep_deliver_msg_orig": deliver_va,
+            "aks_sel7_ok_cont": sel7_cbnz_va + 4,
+            "aks_sel7_err_orig": sel7_err_target,
+            "aks_sel7_ret_ok": sel7_ok_target,
+        },
+    )
+    if len(code) > code_budget or bss > data_budget:
+        raise RuntimeError(f"sep_aks_rsep_shim_cave exceeded limits: code={len(code):#x}, bss={bss:#x}")
+
+    fk.patch_bytes(
+        "cave.sep_aks_rsep_shim_code",
+        code_va,
+        code,
+        expected=b"\x00" * len(code),
+        note=f"Compiled {shim_src.name} ({len(code)} B code, {bss} B bss @ {data_va:#x})",
+    )
+    for pname, va, sym, label in (
+        ("aks.rsep_make_sys_bag_shim", make_sys_va, "aks_make_system_keybag_shim", "skip sks cmd 13, record alias + owner_tok"),
+        ("aks.rsep_get_sys_bag_wrap", get_sys_va, "aks_get_system_keybag_wrap", "serve sks cmd 45 from alias table"),
+        ("aks.rsep_eff_actual_wrap", eff_actual_va, "aks_effective_bag_handle_actual_wrap", "translate aliased bag handles + hint tok"),
+        ("aks.rsep_eff_kpi_wrap", eff_kpi_va, "aks_effective_bag_handle_kpi_wrap", "translate aliased bag handles (kpi) + hint tok"),
+        ("aks.rsep_unload_kb_wrap", unload_va, "aks_unload_keybag_wrap", "unload/retain aliased bag handles"),
+    ):
+        fk.patch_u32(
+            pname,
+            va + 4,
+            fk.encode_b(va + 4, syms[sym]),
+            expected_insn=PACIBSP,
+            note=f"AppleSEPKeyStore {va:#x}: {label} -> {syms[sym]:#x}",
+        )
+    fk.patch_u32(
+        "aks.rsep_deliver_msg_wrap",
+        thunk_b_va,
+        fk.encode_b(thunk_b_va, syms["aks_sep_deliver_msg_wrap"]),
+        expected_insn=0x14000001,
+        note=f"AppleSEPKeyStore thunk {thunk_b_va:#x}: block cmd 27 & translate tok -> {syms['aks_sep_deliver_msg_wrap']:#x}",
+    )
+    fk.patch_u32(
+        "aks.rsep_sel7_err_fallback",
+        sel7_cbnz_va,
+        fk.encode_b(sel7_cbnz_va, syms["aks_sel7_err_fallback"]),
+        expected_insn=sel7_orig_cbnz,
+        note=f"AppleSEPKeyStore sel 7 {sel7_cbnz_va:#x}: fallback 0x4 only for handle 0/-6 -> {syms['aks_sel7_err_fallback']:#x}",
+    )
+    fk.patch_u32(
+        "aks.rsep_timeout_strike_cap",
+        cmp_va,
+        0x71000EBF,  # cmp w21, #3
+        expected_insn=0x710052BF,
+        note="Cap sks timeout strike from 20 to 3 (18s) with rsep shim active",
+    )
+    bge_delta = (clean_err_va - bge_va) // 4
+    if not (-(1 << 18) <= bge_delta < (1 << 18)):
+        raise ValueError(f"b.ge target {clean_err_va:#x} out of range from {bge_va:#x}")
+    fk.patch_u32(
+        "aks.rsep_timeout_no_panic",
+        bge_va,
+        0x5400000A | ((bge_delta & 0x7FFFF) << 5),  # b.ge clean_err_va
+        expected_insn=orig_bge,
+        note=f"Redirect sks timeout strike b.ge to clean kIOReturnError epilogue {clean_err_va:#x}",
+    )
+
+
 def _find_iocpu_sleep_sites(fk: FilesetKernel) -> dict[str, int]:
     """Find in IOCPUSleepKernel() what kernel_caves/s2idle_cave.c needs.
 
@@ -9520,6 +9921,43 @@ def patch_acm_no_sep_stall(fk: FilesetKernel) -> None:
                     note="Skip 7x150ms ACM extPerformCommand DEVICE OFFLINE retry loop",
                 )
                 break
+
+
+def patch_acm_sep_available(fk: FilesetKernel) -> None:
+    """Enable native AppleSEPCredentialManager to bind `sep-endpoint,scrd` under rsep preload.
+
+    Our DT keeps `/chosen/sepfw-load-at-boot = 0` so launchd `init_data_protection`
+    does not panic on missing `iSCPreboot/SFR/current/sep-firmware.img4`, while
+    Stage 2.2A/B preloads `rsep` in ~0.75s. Returning `1` from `isSEPAvailable()`
+    lets native AppleSEPCredentialManager bind `sep-endpoint,scrd` and interoperate
+    with native AppleSEPKeyStore (`sks <-> scrd`).
+    """
+    acm = "com.apple.driver.AppleSEPCredentialManager"
+    sva = fk.find_cstring(b"sepfw-load-at-boot\x00", acm)
+    xrefs = fk.find_adrp_add_xrefs(sva, acm)
+    if not xrefs:
+        raise LookupError("Could not locate sepfw-load-at-boot xref in AppleSEPCredentialManager")
+    fn_pacibsp = None
+    for d in range(4, 0x100, 4):
+        if fk.read_u32(xrefs[0] - d) == 0xD503237F:  # pacibsp (keep preceding `bti c` intact)
+            fn_pacibsp = xrefs[0] - d
+            break
+    if fn_pacibsp is None:
+        raise LookupError(f"Could not find pacibsp prologue for isSEPAvailable near {xrefs[0]:#x}")
+    fk.patch_u32(
+        "acm.sep_available_true",
+        fn_pacibsp,
+        0x52800020,  # mov w0, #1
+        expected_insn=0xD503237F,
+        note="AppleSEPCredentialManager isSEPAvailable() -> mov w0, #1 (rsep preload active)",
+    )
+    fk.patch_u32(
+        "acm.sep_available_true",
+        fn_pacibsp + 4,
+        RET,
+        expected_insn=fk.read_u32(fn_pacibsp + 4),
+        note="AppleSEPCredentialManager isSEPAvailable() -> ret",
+    )
 
 
 def patch_hdcp_and_hpm_no_deadlock(fk: FilesetKernel) -> None:
@@ -15468,8 +15906,14 @@ def _apply_all_kernel_patches_inner(
     patch_bsd_disable_jit_fatal_exceptions(fk)
     if os.environ.get("MACOSONIPAD_ALLOW_PTRACE_ATTACH", "0") == "1":
         patch_bsd_ptrace_allow_attach(fk, sc_map)
-    patch_acm_no_sep_stall(fk)
+    native_sep_acm = os.environ.get("MACOSONIPAD_NATIVE_SEP_ACM", "0") == "1"
+    if native_sep_acm:
+        patch_acm_sep_available(fk)
+    else:
+        patch_acm_no_sep_stall(fk)
     patch_sep_quiesce_unbooted(fk)
+    if os.environ.get("MACOSONIPAD_SEP_PRELOAD", "0") == "1":
+        patch_sep_rsep_preload(fk)
     if os.environ.get("MACOSONIPAD_NO_HDCP_WAIT", "1") == "1":
         patch_hdcp_and_hpm_no_deadlock(fk)
     patch_lifs_no_vfs_setowner(fk)
@@ -15523,11 +15967,20 @@ def _apply_all_kernel_patches_inner(
             if kextport_env == "1"
             else [n.strip() for n in kextport_env.split(",") if n.strip()]
         )
+    if os.environ.get("MACOSONIPAD_NATIVE_SEP_KEYSTORE", "0") == "1":
+        kp_names = [n for n in kp_names if n != "AppleVPKeyStore"]
+    if native_sep_acm:
+        kp_names = [n for n in kp_names if n != "AppleVPCredentialManager"]
     port_sandbox = "Sandbox" in kp_names
     port_quarantine = "Quarantine" in kp_names
     port_vpks = "AppleVPKeyStore" in kp_names
 
-    if not port_vpks:
+    aks_rsep_shim_enabled = (
+        not port_vpks
+        and os.environ.get("MACOSONIPAD_NATIVE_SEP_KEYSTORE", "0") == "1"
+        and os.environ.get("MACOSONIPAD_SEP_AKS_RSEP_SHIM", "1") == "1"
+    )
+    if not port_vpks and not aks_rsep_shim_enabled:
         patch_aks_lock_state_unlocked(fk)
     patch_watchdog_disable_timeout(fk)
     if not port_sandbox:
@@ -15555,6 +16008,8 @@ def _apply_all_kernel_patches_inner(
         port_quarantine=port_quarantine,
         port_vpks=port_vpks,
     )
+    if aks_rsep_shim_enabled:
+        patch_sep_aks_rsep_shim(fk, Path(cave_src).parent)
     patch_amfi_xml_entitlements_cave(fk, Path(cave_src).parent)
     if not restore_ramdisk:
         patch_bsd_kern_bootuuid(fk)
