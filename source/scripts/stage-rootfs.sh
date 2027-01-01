@@ -2225,6 +2225,25 @@ j217 | j218)
     ;;
 esac
 
+# J217/J218: keep Spotlight from (re)indexing high-churn data on 3 GB. The Applications
+# view needs the app-bundle index; logs/caches/containers only make mds/mdworker burn
+# the two performance cores and pressure the compressor right after boot.
+case "${BOARD:-j417}" in
+j217 | j218)
+    for _never_index in \
+        "$TARGET/private/var/folders" \
+        "$TARGET/private/var/log" \
+        "$TARGET/private/var/db/diagnostics" \
+        "$TARGET/private/var/db/uuidtext" \
+        "$TARGET/private/tmp" \
+        "$TARGET/Library/Caches" \
+        "$TARGET/Users/mac/Library/Caches" \
+        "$TARGET/Users/mac/Library/Logs"; do
+        [ -d "$_never_index" ] && : > "$_never_index/.metadata_never_index"
+    done
+    ;;
+esac
+
 # Stage event-driven user HID preferences & keyboard modifier-mapping restorer in BTM LaunchAgents
 # (suppresses spurious "Background Items Added" notifications while launchd auto-bootstraps it).
 # Replaces the old one-shot hardcoded hid-accel script so user Mouse/Scroll/Trackpad/Double-Click

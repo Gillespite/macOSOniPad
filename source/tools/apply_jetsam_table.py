@@ -46,12 +46,36 @@ TARGETS = [
     ('App', 'com.apple.notificationcenterui.agent', 110),
     ('App', 'com.apple.finder', 110),
     ('App', 'com.apple.Finder', 110),
+    # Spotlight's "Applications" view, app icons and app launching. On 3 GB iOS jetsam
+    # these run at the stock Mac bands (Daemon priority 40, soft limits 15-100 MB) and
+    # were the first victims while Spotlight was indexing after boot, leaving the
+    # Applications window blank/spinning and restarting iconservicesd. Keep them alive
+    # so the app browser can finish loading under memory pressure.
+    ('App', 'com.apple.Spotlight', 180),
+    ('Daemon', 'com.apple.corespotlightd', 160),
+    ('Daemon', 'com.apple.corespotlightservice', 140),
+    ('Daemon', 'com.apple.iconservices.iconservicesagent', 170),
+    ('Daemon', 'com.apple.iconservices.iconservicesd', 170),
+    ('Daemon', 'com.apple.metadata.mds', 170),
+    ('Daemon', 'com.apple.metadata.mds.index', 150),
+    ('Daemon', 'com.apple.metadata.mds.scan', 130),
+    ('Daemon', 'com.apple.metadata.mds.spindump', 130),
+    ('Daemon', 'com.apple.coreservices.launchservicesd', 170),
 ]
 # (default category, label, min soft limit MB). -1 (unlimited) is left untouched.
 RELAX = [
     ('Daemon', 'com.apple.WindowServer', 1536),
     ('Daemon', 'com.apple.hidd', 1536),
     ('App', 'com.apple.loginwindow', 1536),
+    ('App', 'com.apple.Spotlight', 1024),
+    ('Daemon', 'com.apple.corespotlightd', 512),
+    ('Daemon', 'com.apple.corespotlightservice', 256),
+    ('Daemon', 'com.apple.iconservices.iconservicesagent', 1024),
+    ('Daemon', 'com.apple.iconservices.iconservicesd', 512),
+    ('Daemon', 'com.apple.metadata.mds', 512),
+    ('Daemon', 'com.apple.metadata.mds.scan', 256),
+    ('Daemon', 'com.apple.metadata.mds.spindump', 256),
+    ('Daemon', 'com.apple.coreservices.launchservicesd', 512),
 ]
 SOFT = ('ActiveSoftMemoryLimit', 'InactiveSoftMemoryLimit')
 HARD = ('ActiveHardMemoryLimit', 'InactiveHardMemoryLimit')
