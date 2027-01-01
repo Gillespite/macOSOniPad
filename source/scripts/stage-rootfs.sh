@@ -1050,6 +1050,47 @@ PLIST
     ;;
 esac
 
+# J217/J218: trim WindowServer compositing cost on the 4-core G11P GPU, whose CoreAnimation
+# pipelines are compiled at runtime (CA_* env above): reduce transparency and motion, and
+# turn off window/dock launch animations for the default desktop user. These were set by
+# hand on the v58 rootfs and must survive a restage.
+case "${BOARD:-j417}" in
+j217 | j218)
+    "$PYTHON" - "$TARGET" <<'PY'
+import os, plistlib, sys
+target = sys.argv[1]
+prefs = os.path.join(target, 'Users/mac/Library/Preferences')
+os.makedirs(prefs, exist_ok=True)
+def update(name, values):
+    path = os.path.join(prefs, name)
+    try:
+        with open(path, 'rb') as f:
+            data = plistlib.load(f)
+    except Exception:
+        data = {}
+    data.update(values)
+    with open(path, 'wb') as f:
+        plistlib.dump(data, f)
+update('.GlobalPreferences.plist', {
+    'NSAutomaticWindowAnimationsEnabled': False,
+    'NSWindowResizeTime': 0.001,
+})
+update('com.apple.universalaccess.plist', {
+    'reduceTransparency': True,
+    'reduceMotion': True,
+})
+update('com.apple.dock.plist', {
+    'launchanim': False,
+    'expose-animation-duration': 0.1,
+})
+PY
+    maybe_chown 501:20 "$TARGET/Users/mac/Library/Preferences" 2>/dev/null || true
+    maybe_chown 501:20 "$TARGET/Users/mac/Library/Preferences/.GlobalPreferences.plist" \
+        "$TARGET/Users/mac/Library/Preferences/com.apple.universalaccess.plist" \
+        "$TARGET/Users/mac/Library/Preferences/com.apple.dock.plist" 2>/dev/null || true
+    ;;
+esac
+
 # Stage retagged iPadOS Apple Pencil HID plugins (DM service plugin + session filters)
 # Rewrite iOS flat framework paths to macOS Versions/A paths so hidd loads USBPairingModule,
 # TetheredInkingModule (Apple Pencil USB-C 0x05AC:0x0421 / 0x004C:0x01E2), and Pencil 2 cleanly.
