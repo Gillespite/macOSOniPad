@@ -1073,6 +1073,14 @@ if [ -f "$MAC_XPROTECT_SVC" ]; then
         -o "$TRANSPLANTED_DIR/XprotectService"
     install -m 755 "$TRANSPLANTED_DIR/XprotectService" "$MAC_XPROTECT_SVC"
 fi
+
+# Keep opendirectoryd from adding a Secure Token (needs the Secure Enclave) when it sets the password of an account:
+# it crashes on the way, and accounts made in System Settings cannot log in.
+MAC_PLISTFILE="$TARGET/System/Library/OpenDirectory/Modules/PlistFile.bundle/Contents/MacOS/PlistFile"
+if [ -f "$MAC_PLISTFILE" ]; then
+    "$PYTHON" "$REPO/tools/patch_opendirectory.py" "$MAC_PLISTFILE" -o "$TRANSPLANTED_DIR/PlistFile"
+    install -m 755 "$TRANSPLANTED_DIR/PlistFile" "$MAC_PLISTFILE"
+fi
 for rev in C-4378__s-B0 C-4378__s-B1; do
     if [ -d "$IPAD_WLAN_DEXT/Firmware/$rev" ]; then
         rsync -aH "$IPAD_WLAN_DEXT/Firmware/$rev/" "$TARGET/usr/share/firmware/wifi/$rev/"
