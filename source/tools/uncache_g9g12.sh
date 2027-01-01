@@ -95,7 +95,9 @@ EOF
 chmod +x "$ADAPTER"
 
 echo "[uncache] dyldex: $DSC_IMG"
-"$VENV/bin/dyldex" -e "$DSC_IMG" -o "$WORK/dex.macho" "$IPAD_DSC" >/dev/null
+# Invoke dyldex through the venv interpreter binary (not its shebang): a console-script
+# shebang breaks with "bad interpreter" when the repo path contains a space.
+"$VENV/bin/python3" "$VENV/bin/dyldex" -e "$DSC_IMG" -o "$WORK/dex.macho" "$IPAD_DSC" >/dev/null
 
 echo "[uncache] uncache.py (slideInfo v5 + LC_DYLD_CHAINED_FIXUPS): $(basename "$OUT_MACHO")"
 VZ_MAC=1 \
