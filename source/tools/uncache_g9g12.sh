@@ -13,6 +13,10 @@
 set -euo pipefail
 export PATH="/opt/homebrew/bin:/usr/local/bin:$PATH"
 
+# Python mmap holds one fd per mapping on macOS, and dyldex maps every transitive
+# dylib dependency, so the default 256 fd limit runs out on the G9G12 GPU stack.
+ulimit -n 65536 2>/dev/null || ulimit -n "$(ulimit -Hn)" 2>/dev/null || true
+
 if [ $# -lt 3 ]; then
     echo "Usage: $0 <ipad_dsc> <dsc_image_path> <output_macho> [retag_macos_macho.py args...]" >&2
     exit 1
