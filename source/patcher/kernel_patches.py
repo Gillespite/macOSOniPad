@@ -12994,6 +12994,56 @@ def patch_memorystatus_desktop_swap(fk: FilesetKernel) -> None:
     )
 
 
+def patch_a12_compressor_space_shortage_no_kill(fk: FilesetKernel) -> None:
+    """A12 23H250: keep freezer swap, but never kill the top process on swap-in.
+
+    With page donation on (required for VM_swapout to create swapfiles), the
+    CONFIG_FREEZE accounting in c_decompress_page() checks at 98% of the in-core
+    compressor limits and synchronously calls
+    memorystatus_kill_on_VM_compressor_space_shortage(FALSE). On 3 GB A12 that killed
+    WindowServer 13-17 min after boot (vm-compressor-space-shortage, band CRITICAL 190)
+    and left a black screen. The -disable_freezer_cseg_acct boot-arg avoids the kill
+    but also sets freezer_swap_enabled=0 (no swapouts at all), so instead bypass the
+    two guarding branches here and let c_seg_swapin proceed as on desktop macOS.
+    """
+    import json
+    from .config import resolve_symmap_path
+    sym_p = resolve_symmap_path(fk.source_path)
+    sm = json.loads(sym_p.read_text())
+    syms = sm.get("symbols", sm)
+    cdp = syms.get("_c_decompress_page")
+    if cdp is None:
+        raise LookupError("Could not resolve _c_decompress_page in A12 symmap")
+    # A12 23H250 (kernelcache.release.ipad11, xnu-12377.162.13): two guards before the
+    # kill block at cdp+0x1c0:
+    #   +0x188: b.hs <unlock+kill>  (c_slots_used + pages_compressed_incore >= limit)
+    #   +0x1bc: b.lo <c_seg_swapin> (incore_seg_count + 1 < segments limit)
+    hs = cdp + 0x188
+    lo = cdp + 0x1bc
+    skip = cdp + 0x258
+    exp_hs = 0x54000242  # b.hs cdp+0x1d0
+    exp_lo = 0x540004E3  # b.lo cdp+0x258
+    if fk.read_u32(hs) != exp_hs or fk.read_u32(lo) != exp_lo:
+        raise LookupError(
+            f"Unexpected c_decompress_page guards at {hs:#x}/{lo:#x}: "
+            f"{fk.read_u32(hs):#010x}/{fk.read_u32(lo):#010x}")
+    fk.patch_u32(
+        "vm.compressor_no_space_shortage_kill_hs",
+        hs,
+        0xD503201F,  # nop -> always evaluate the second guard
+        expected_insn=exp_hs,
+        note="A12: do not take the c_slots_used+incore >= nearing-limit branch (skip sync kill)",
+    )
+    disp = (skip - lo) >> 2
+    fk.patch_u32(
+        "vm.compressor_no_space_shortage_kill_lo",
+        lo,
+        0x14000000 | (disp & 0x3FFFFFF),  # b <skip>
+        expected_insn=exp_lo,
+        note="A12: always skip the vm-compressor-space-shortage sync kill block and swap in",
+    )
+
+
 def patch_m68_buttons_consumer(fk: FilesetKernel) -> None:
     """Advertise Consumer Control (0x0C) usage page on AppleM68Buttons.
 
@@ -17298,6 +17348,8 @@ def _apply_all_kernel_patches_inner(
     if not restore_ramdisk:
         patch_vm_enable_swap(fk, use_vm_vol=not single_volume)
         patch_memorystatus_desktop_swap(fk)
+        if a12_layout:
+            patch_a12_compressor_space_shortage_no_kill(fk)
     patch_nosys_no_sigsys(fk, sc_map)
     patch_audit_and_csrctl_cave(
         fk,
