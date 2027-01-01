@@ -1823,10 +1823,18 @@ PLIST
 maybe_chown root:wheel "$BTM_LD_DIR/com.macosonipad.uartsh.plist"
 chmod 644 "$BTM_LD_DIR/com.macosonipad.uartsh.plist"
 
-# Turn off page donation, or the kernel stops compacting its compressed memory and the system hangs after
-# an hour or so: with kern.swap_all_apps=1 VM_swapout only empties the queue of donated segments once it
-# is larger than kern.memorystatus_swap_trigger_pages (over 1 GB), but with kern.vm_compressor=4 the
-# compactor waits as soon as four segments are queued. Only apps donate, so this has to run before login.
+# Page donation: on 4 GB+ iPads turning it off avoided a compactor stall (with kern.swap_all_apps=1
+# VM_swapout only drains the donated-segment queue once it exceeds kern.memorystatus_swap_trigger_pages,
+# while vm_compressor=4 makes the compactor wait as soon as four segments are queued).
+# On A12 with 3 GB, donation OFF has a worse problem: the late-swapout queue stays empty, so
+# vm.swapusage is 0.00M and the kernel never creates a swapfile — every page lives in the compressed
+# store (~168k pages at 3 GB) and the system thrashes under memory pressure. With donation ON the
+# kernel creates swapfile0 on the VM volume (observed: 128 MB, used 6 MB, compressor pages drop).
+# Keep it requested explicitly via the sysctl so it survives any default change.
+_VM_DONATE_MODE=0
+case "${BOARD:-j417}" in
+j217 | j218) _VM_DONATE_MODE=1 ;;
+esac
 cat > "$BTM_LD_DIR/com.macosonipad.vm-donate.plist" <<'PLIST'
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -1837,13 +1845,15 @@ cat > "$BTM_LD_DIR/com.macosonipad.vm-donate.plist" <<'PLIST'
     <key>ProgramArguments</key>
     <array>
         <string>/usr/sbin/sysctl</string>
-        <string>vm.vm_page_donate_mode=0</string>
+        <string>vm.vm_page_donate_mode=__VM_DONATE_MODE__</string>
     </array>
     <key>RunAtLoad</key>
     <true/>
 </dict>
 </plist>
 PLIST
+sed -i '' "s/__VM_DONATE_MODE__/${_VM_DONATE_MODE}/" "$BTM_LD_DIR/com.macosonipad.vm-donate.plist" 2>/dev/null || \
+    sed -i "s/__VM_DONATE_MODE__/${_VM_DONATE_MODE}/" "$BTM_LD_DIR/com.macosonipad.vm-donate.plist"
 maybe_chown root:wheel "$BTM_LD_DIR/com.macosonipad.vm-donate.plist"
 chmod 644 "$BTM_LD_DIR/com.macosonipad.vm-donate.plist"
 
