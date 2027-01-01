@@ -22,6 +22,9 @@ If you run into issues or need help with setup, point a coding agent such as [An
 
 As of right now, this project supports running macOS Golden Gate 27.3.1 on iPad Pro (A12Z, A12X). With a frontier coding agent such as [Antigravity](https://antigravity.google) and some patience, this project can be ported to any other iPad with A12 and A13 chip. If you've successfully ported macOS to another iPad, please [open a pull request](https://github.com/nfzerox/macOSOniPad/pulls). Contributions are welcome!
 
+An experimental A12 bring-up (iPad Air 3, j217) is documented in [source/docs/a12.md](source/docs/a12.md).
+A demo video of the A12 bring-up is available on Bilibili: [iPad Air 3 running macOS 27 natively](https://www.bilibili.com/video/BV1J32izeETP).
+
 ### How well do apps and peripherals work?
 
 As of right now, iPad Pro (A12Z, A12X) boots to a responsive macOS desktop with the following working:
